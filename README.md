@@ -13,15 +13,14 @@ It is an experiment. Many apps are slow, some show graphical glitches, and games
 | Android | LineageOS 24 (Android 17), unmodified. It is up after about 32 seconds |
 | Graphics | OpenGL ES 3.2 and Vulkan, on the console's GPU. 3DMark Wild Life: 4,913 points |
 | Video | H.264 and VP9 with the console's decoder, HEVC and the rest on the CPU |
-| Sound, touch, battery | Work. There is no microphone |
+| Sound, touch, battery | Work |
 | Network | The console's connection, IPv4 only |
 | Apps | `adb install` from a PC, or an app store in Android. They need a version for 64-bit ARM |
-| Not there yet | Buttons, sticks and USB keyboards in Android, Google's services, Bluetooth, camera |
+| Not there yet | Buttons, sticks and USB keyboards in Android, Google's services, Bluetooth, camera, mic |
 
 ## Install
 
-You need a Switch 2 with kaiHEN that can start homebrew over a game, and 10 GB of free space on the SD card.
-It was tried on firmware 23.0.1 only.
+You need a Switch 2 with kaiHEN
 
 1. Copy `ouncarium.nro` from the [releases](https://github.com/nyathea/ouncarium/releases) into `/switch/` on the SD card.
 2. Get Android (1.2 GB) on a computer with Python 3.9 or newer. With the SD card in the computer:
@@ -31,7 +30,7 @@ It was tried on firmware 23.0.1 only.
    ```
 
    Without a path it makes `build/sdcard`, whose folder `switch` goes to the root of the card.
-3. Start Ouncarium from the homebrew menu, over a game, and press R.
+3. Start Ouncarium from the homebrew menu and press R.
 
 The first start makes the disk that Android writes to, 8 GB in `/switch/ouncarium/android/data.img`. Delete
 that file to begin with a new Android.
@@ -51,10 +50,7 @@ While Android runs, − changes between its picture and its log. **To end it**, 
 menu: swipe down from the top of the screen and touch the power sign. Pressing + twice ends it at once and
 can lose what was changed in the last seconds.
 
-**Higher clocks are on unless you turn them off.** The CPU then runs at 1,702 MHz, which is above what the system
-itself uses. The RAM runs at 3,200 MHz in the hand if the CPU keeps its speed with that, and in the dock at the most
-that the system allows (3,750 MHz on the console where this was tried). The voltages are the system's own. The usual
-clocks come back when the program ends or the chip gets to 85 °C. It is your console and your risk.
+**Higher clocks are on unless you turn them off.** The CPU then runs at 1,702 MHz and The RAM runs at 3,200 MHz.
 
 **Apps from a PC:** press Up in the menu, which shows the console's address, and start Android. When the log says
 "Android is ready for a PC":
@@ -64,15 +60,13 @@ adb connect 192.168.1.23    # the address from the menu
 adb install app.apk
 ```
 
-Android asks once whether it may. A computer that you allow can do all that `adb shell` can, and the
-connection is not encrypted. Use it only in a network that you trust, and turn it off again.
+Android asks once whether it may. A computer that you allow can do all that `adb shell` can.
 
 **Files in `/switch/ouncarium/android/`:** `off.txt` lists programs of Android that are turned off, and says how to turn
 them on. A number in `gpu-memory.txt` (MiB, 1400 to 5000) is what stays outside of Android for the GPU and the
 program, instead of 1500.
 
-**When something fails**, open an issue with `/switch/ouncarium/linux-android.txt` (or `linux-graphics.txt` for ZR), and
-kaiHEN's crash report if there is one. The log has what Android's programs write to it and the console's address in your
+**When something fails**, open an issue with `/switch/ouncarium/linux-android.txt`, The log has what Android's programs write to it and the console's address in your
 network, so look through it first. If the program hangs, press + until it ends: that makes a crash report that shows where.
 
 ## Build
