@@ -4,14 +4,14 @@
 #include <cstdint>
 #include <string>
 
-/* Higher clocks while a guest runs: the CPU's
- * highest everywhere, the RAM at 3200 MHz in the hand and at its highest in the dock,
- * and the GPU at 1007 MHz in the dock, which is what the system gives it there. The
- * system picks the voltages.
+/* Higher clocks while a guest runs and the console has a charger or is in the dock: the
+ * CPU's highest, the RAM at 3200 MHz in the hand and at its highest in the dock, and the
+ * GPU at 1007 MHz in the dock, which is what the system gives it there. The system picks
+ * the voltages. On battery the clocks stay as the system has them.
  *
  * The CPU can have a rate and yet run at half of it, so the highest is the highest that
- * is also measured. A faster RAM must not cost the CPU's speed either. Without a charger
- * it does, so a charger that comes later is a reason to try again.
+ * is also measured. A faster RAM must not cost the CPU's speed either; without a charger
+ * it does.
  *
  * When Sky-OC runs, it is asked for these rates, because it puts back what others set.
  *
@@ -44,11 +44,14 @@ private:
 	[[nodiscard]] Rates usual() const;
 	[[nodiscard]] std::string find_limits();
 	/* Tries the CPU's rates from the usual one up and keeps the highest real one, then
-	 * the RAM's as long as the CPU stays as fast. */
+	 * the RAM's as long as the CPU stays as fast. On battery, the usual ones. */
 	[[nodiscard]] std::string choose();
 	/* Its second part. `good`: the CPU has its speed with the RAM as it is. */
 	[[nodiscard]] std::string choose_ram(bool good);
-	/* Tries higher rates again when a charger has come. */
+	[[nodiscard]] bool has_power() const;
+	/* Whether it came or went since the last time. */
+	bool look_for_charger();
+	/* Higher rates when a charger has come, the usual ones when it is gone. */
 	[[nodiscard]] std::string check_charger();
 	/* Goes back a step when the CPU no longer keeps the rate it has. */
 	[[nodiscard]] std::string check_cpu();

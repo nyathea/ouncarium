@@ -200,15 +200,18 @@ The log's `speed:` lines say how much heap was free at the least.
 
 ## Clocks
 
-`apps/boot/clocks.cpp` sets the CPU to 1,702 MHz and the RAM to 3,200 MHz in the hand and the system's highest in the dock (3,750 on the
-console tried), through `clkrst`. It
-reads the voltages and never sets one.
+With a charger or in the dock, `apps/boot/clocks.cpp` sets the CPU to 1,702 MHz and the RAM to 3,200 MHz in the hand and
+the system's highest in the dock (3,750 on the console tried), through `clkrst`. On battery it lets go of them. It reads the
+voltages and never sets one.
 
 - A rate ends with the session that set it, so the session stays open. Rates that are lost are set again.
-- **In the hand, raised RAM can halve the CPU's clock** while `clkrst` still names the full one. So the program measures
-  the CPU. When it is below 90% twice in a row, first the RAM and then the CPU goes back. In the logs so far this happened
-  without a charger and not with one, so a charger that is plugged in later gives the higher rates another try, twice at most.
-- The usual rates come back at the end, and at 85 °C.
+- **On battery, a RAM above 2,133 MHz halves the CPU's clock**, at each rate and with a full battery too, while `clkrst`
+  still names the full one. The system itself allows its dock's rates and 1,702 MHz only when `psm` says that the charger
+  gives enough power. What halves the clock is not in `ptm`, `pcv` or `psc`; it is the program behind `clkrst` or the chip's
+  firmware.
+- A charger can be too weak. So the program measures the CPU. When it is below 90% twice in a row, first the RAM and then
+  the CPU goes back. A charger that comes later gives the higher rates two tries, after 3 s and 20 s.
+- The usual rates come back at the end, and at 85 °C. What a crashed run left raised is put back at the next start.
 
 ## What limits the speed
 

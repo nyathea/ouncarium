@@ -653,7 +653,7 @@ void show_menu(const AndroidFiles &files)
 		disk == 0 ? ", made at the first start" : ""));
 	line("X", setting("swap on the SD card", swap == 0 ? "off" : size_of(swap)));
 	line("ZL", setting("higher clocks for the CPU and the RAM", fast_clocks ? "on" : "off",
-		fast_clocks ? " (warmer, and the battery lasts less)" : ""));
+		fast_clocks ? " (only with a charger or in the dock; warmer)" : ""));
 	if (all_cpus() > few_cpus)
 		line("Down", setting("CPU cores for Android", std::to_string(guest_cpus),
 			(" of " + std::to_string(all_cpus())).c_str()));

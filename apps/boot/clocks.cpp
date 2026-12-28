@@ -263,7 +263,8 @@ std::string Clocks::raise()
 	has_charger_ = read_battery().powered;
 	said += text("clocks: before any change the CPU runs at %.0f MHz\n", measure_());
 	said += choose();
-	return said + "clocks raised: " + describe() + "\n";
+	return said + (has_power() ? "clocks raised: " : "clocks on battery: ") + describe() +
+		"\n";
 }
 
 void Clocks::put(unsigned module, std::uint32_t rate)
@@ -281,9 +282,10 @@ void Clocks::put(unsigned module, std::uint32_t rate)
 		return;
 	}
 	wanted = rate;
-	if (rate > usually)
+	/* Not held by this run and yet too high: a run that crashed left it so. */
+	if (rate > usually || (!is_open[module] && is_below(usually, rate_of(module))))
 		(void)set_rate(module, rate);
-	else
+	if (rate <= usually)
 		(void)release(module, rate);
 	/* For the voltage, and for what may slow the CPU down. */
 	svcSleepThread(20'000'000);
@@ -304,9 +306,11 @@ bool Clocks::attempt(std::string &said)
 std::string Clocks::choose()
 {
 	const Rates usually = usual();
-	std::string said = "clocks: the CPU's rate = measured MHz, mV:";
 	put(ram, usually.ram);
 	put(cpu, usually.cpu);
+	if (!has_power())
+		return "clocks: no charger, so they stay as the system has them\n" + set_gpu();
+	std::string said = "clocks: the CPU's rate = measured MHz, mV:";
 	bool good = attempt(said);
 	std::uint32_t best = usually.cpu;
 	if (has_sky_oc_) {
@@ -339,6 +343,7 @@ std::string Clocks::choose()
 	said += choose_ram(good) + "\n" + set_gpu();
 	slow_ = 0;
 	measured_at_ = armGetSystemTick();
+	try_at_ = measured_at_ + seconds_to_next_try * armGetSystemTickFreq();
 	return said;
 }
 
@@ -364,18 +369,26 @@ std::string Clocks::choose_ram(bool good)
 	return said;
 }
 
+/* The system goes to the dock's configuration only when the dock has enough power. */
+bool Clocks::has_power() const { return has_charger_ || is_docked(configuration_); }
+
+bool Clocks::look_for_charger()
+{
+	looked_at_ = armGetSystemTick();
+	const auto battery = read_battery();
+	const bool powered = battery.present ? battery.powered : has_charger_;
+	if (powered == std::exchange(has_charger_, powered))
+		return false;
+	tries_ = powered ? charger_tries : 0;
+	try_at_ = looked_at_ + seconds_to_first_try * armGetSystemTickFreq();
+	return true;
+}
+
 std::string Clocks::check_charger()
 {
 	const std::uint64_t now = armGetSystemTick(), second = armGetSystemTickFreq();
-	if (now - looked_at_ >= second) {
-		looked_at_ = now;
-		const auto battery = read_battery();
-		const bool powered = battery.present ? battery.powered : has_charger_;
-		if (powered != std::exchange(has_charger_, powered)) {
-			tries_ = powered ? charger_tries : 0;
-			try_at_ = now + seconds_to_first_try * second;
-		}
-	}
+	if (now - looked_at_ >= second && look_for_charger() && !has_power())
+		return choose() + "clocks on battery: " + describe() + "\n";
 	if (tries_ == 0 || now < try_at_)
 		return {};
 	const std::uint32_t most = is_docked(configuration_) ? most_ram_ : most_ram_in_hand;
@@ -388,7 +401,7 @@ std::string Clocks::check_charger()
 		return {};
 	}
 	--tries_;
-	std::string said = "clocks: there is a charger now, so higher rates get another try\n";
+	std::string said = "clocks: there is a charger, so higher rates get a try\n";
 	if (cpu_rate_ < highest(cpu_rates, most_cpu_)) {
 		said += choose();
 	} else {
@@ -473,6 +486,7 @@ std::string Clocks::check()
 	if (const std::uint32_t id = has_configuration_ ? configuration_now() : 0;
 	    id != 0 && id != configuration_) {
 		configuration_ = id;
+		(void)look_for_charger();
 		/* There is more power in the dock. */
 		const std::string said = choose();
 		return said + text("clocks for configuration %#x, %s: ", id,
@@ -480,6 +494,9 @@ std::string Clocks::check()
 	}
 	if (std::string said = check_charger(); !said.empty())
 		return said;
+	/* On battery none is held, so none can be lost. */
+	if (!has_power())
+		return {};
 	if (std::string said = check_cpu(); !said.empty() || has_sky_oc_)
 		return said;
 	const Rates have = now();

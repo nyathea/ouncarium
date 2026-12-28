@@ -47,7 +47,8 @@ While Android runs, − changes between its picture and its log. **To end it**, 
 menu: swipe down from the top of the screen and touch the power sign. Pressing + twice ends it at once and
 can lose what was changed in the last seconds.
 
-**Higher clocks are on unless you turn them off.** The CPU then runs at 1,702 MHz and The RAM runs at 3,200 MHz.
+**Higher clocks are on unless you turn them off.** With a charger or in the dock, the CPU then runs at 1,702 MHz and the RAM
+at 3,200 MHz or more. On battery both stay as the system has them.
 
 **Android's disk** is `/switch/ouncarium/android/data.img`. Y makes it larger, up to 256 GB, and what is on it stays. The file
 takes all of its size on the card at once, and it cannot be made smaller again. Delete it to begin with a new Android.
