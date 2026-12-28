@@ -126,3 +126,6 @@ Ouncarium is under the GPL 2.0 or later ([LICENSE](LICENSE)), as is Kernarium. I
 
 Android's image and the code converted from it have the licences of LineageOS and its parts. This project has nothing to
 do with Nintendo or Google.
+
+The icon: the Android robot is reproduced or modified from work created and shared by Google and used according to terms
+described in the [Creative Commons](https://creativecommons.org/licenses/by/3.0/) 3.0 Attribution License. Android is a trademark of Google LLC.

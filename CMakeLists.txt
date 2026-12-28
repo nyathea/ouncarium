@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 cmake_minimum_required(VERSION 3.25)
-project(ouncarium VERSION 0.53.0 LANGUAGES C CXX ASM)
+project(ouncarium VERSION 0.54.0 LANGUAGES C CXX ASM)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -437,9 +437,9 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
         COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tools/check_svc.py ${PROGRAM}.elf
         COMMAND ${DEVKITPRO}/tools/bin/nacptool --create "Ouncarium" "Ouncarium" ${PROJECT_VERSION} ${PROGRAM}.nacp
         COMMAND
-            ${DEVKITPRO}/tools/bin/elf2nro ${PROGRAM}.elf ${PROGRAM}.nro --icon=${LIBOUNCE}/default_icon.jpg
+            ${DEVKITPRO}/tools/bin/elf2nro ${PROGRAM}.elf ${PROGRAM}.nro --icon=${PROJECT_SOURCE_DIR}/apps/boot/icon.jpg
             --nacp=${PROGRAM}.nacp --romfsdir=${_files}
-        DEPENDS boot ${_libraries} ${_archives} $<TARGET_OBJECTS:boot> ${_files}/vmlinux tools/check_svc.py
+        DEPENDS boot ${_libraries} ${_archives} $<TARGET_OBJECTS:boot> ${_files}/vmlinux apps/boot/icon.jpg tools/check_svc.py
         COMMAND_EXPAND_LISTS
         VERBATIM
     )
