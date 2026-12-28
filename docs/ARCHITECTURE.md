@@ -206,7 +206,8 @@ reads the voltages and never sets one.
 
 - A rate ends with the session that set it, so the session stays open. Rates that are lost are set again.
 - **In the hand, raised RAM can halve the CPU's clock** while `clkrst` still names the full one. So the program measures
-  the CPU. When it is below 90% twice in a row, first the RAM and then the CPU goes back.
+  the CPU. When it is below 90% twice in a row, first the RAM and then the CPU goes back. In the logs so far this happened
+  without a charger and not with one, so a charger that is plugged in later gives the higher rates another try, twice at most.
 - The usual rates come back at the end, and at 85 °C.
 
 ## What limits the speed

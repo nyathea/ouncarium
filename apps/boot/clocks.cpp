@@ -29,6 +29,10 @@ constexpr std::uint32_t most_ram_in_hand = 3'200'000'000;
 constexpr std::uint32_t dock_gpu = 1'007'250'000;
 /* Of the chip. The system has limits of its own, which are higher. */
 constexpr float too_hot = 85.0F;
+/* A charger and the console first agree on the power. A try that fails may also be chance,
+ * or too early, so there is a second one. */
+constexpr unsigned charger_tries = 2;
+constexpr std::uint64_t seconds_to_first_try = 3, seconds_to_next_try = 20;
 /* So many losses have a line each; the rest is only counted. */
 constexpr unsigned told_losses = 8;
 
@@ -73,6 +77,17 @@ bool is_open[3];
 }
 
 double megahertz(std::uint32_t rate) { return rate / 1e6; }
+
+/* The highest of these that is allowed; 0 when none is. */
+template <std::size_t count>
+std::uint32_t highest(const std::uint32_t (&rates)[count], std::uint32_t most)
+{
+	std::uint32_t best = 0;
+	for (const std::uint32_t rate : rates)
+		if (rate <= most)
+			best = rate;
+	return best;
+}
 
 /* The clock's hardware does not have every rate exactly. */
 bool is_below(std::uint32_t rate, std::uint32_t wanted)
@@ -245,6 +260,7 @@ std::string Clocks::raise()
 	raised_ = true;
 	/* The clocks may depend on it. */
 	said += describe_battery();
+	has_charger_ = read_battery().powered;
 	said += text("clocks: before any change the CPU runs at %.0f MHz\n", measure_());
 	said += choose();
 	return said + "clocks raised: " + describe() + "\n";
@@ -287,7 +303,6 @@ bool Clocks::attempt(std::string &said)
 /* One after the other, so that the log shows which of them slows the CPU down. */
 std::string Clocks::choose()
 {
-	const bool docked = is_docked(configuration_);
 	const Rates usually = usual();
 	std::string said = "clocks: the CPU's rate = measured MHz, mV:";
 	put(ram, usually.ram);
@@ -321,9 +336,19 @@ std::string Clocks::choose()
 		good = attempt(said);
 	}
 
-	std::uint32_t best_ram = usually.ram;
+	said += choose_ram(good) + "\n" + set_gpu();
+	slow_ = 0;
+	measured_at_ = armGetSystemTick();
+	return said;
+}
+
+std::string Clocks::choose_ram(bool good)
+{
+	const std::uint32_t most = is_docked(configuration_) ? most_ram_ : most_ram_in_hand;
+	std::string said;
+	std::uint32_t best_ram = ram_rate_;
 	for (const std::uint32_t rate : ram_rates) {
-		if (rate <= usually.ram || rate > (docked ? most_ram_ : most_ram_in_hand))
+		if (rate <= best_ram || rate > most)
 			continue;
 		put(ram, rate);
 		said += text(" with RAM at %.0f", megahertz(rate));
@@ -336,10 +361,49 @@ std::string Clocks::choose()
 		said += text(" RAM back to %.0f", megahertz(best_ram));
 		(void)attempt(said);
 	}
-	said += "\n" + set_gpu();
-	slow_ = 0;
-	measured_at_ = armGetSystemTick();
 	return said;
+}
+
+std::string Clocks::check_charger()
+{
+	const std::uint64_t now = armGetSystemTick(), second = armGetSystemTickFreq();
+	if (now - looked_at_ >= second) {
+		looked_at_ = now;
+		const auto battery = read_battery();
+		const bool powered = battery.present ? battery.powered : has_charger_;
+		if (powered != std::exchange(has_charger_, powered)) {
+			tries_ = powered ? charger_tries : 0;
+			try_at_ = now + seconds_to_first_try * second;
+		}
+	}
+	if (tries_ == 0 || now < try_at_)
+		return {};
+	const std::uint32_t most = is_docked(configuration_) ? most_ram_ : most_ram_in_hand;
+	const auto has_all = [&] {
+		return cpu_rate_ >= highest(cpu_rates, most_cpu_) &&
+			ram_rate_ >= highest(ram_rates, most);
+	};
+	if (has_all()) {
+		tries_ = 0;
+		return {};
+	}
+	--tries_;
+	std::string said = "clocks: there is a charger now, so higher rates get another try\n";
+	if (cpu_rate_ < highest(cpu_rates, most_cpu_)) {
+		said += choose();
+	} else {
+		said += "clocks: the CPU's rate = measured MHz, mV:";
+		/* When it is slow already, a faster RAM would tell nothing. */
+		if (attempt(said))
+			said += choose_ram(true);
+		said += "\n";
+		slow_ = 0;
+		measured_at_ = armGetSystemTick();
+	}
+	if (has_all())
+		tries_ = 0;
+	try_at_ = armGetSystemTick() + seconds_to_next_try * second;
+	return said + "clocks with a charger: " + describe() + "\n";
 }
 
 std::string Clocks::check_cpu()
@@ -414,6 +478,8 @@ std::string Clocks::check()
 		return said + text("clocks for configuration %#x, %s: ", id,
 			is_docked(id) ? "in the dock" : "in the hand") + describe() + "\n";
 	}
+	if (std::string said = check_charger(); !said.empty())
+		return said;
 	if (std::string said = check_cpu(); !said.empty() || has_sky_oc_)
 		return said;
 	const Rates have = now();

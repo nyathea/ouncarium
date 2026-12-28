@@ -10,7 +10,8 @@
  * system picks the voltages.
  *
  * The CPU can have a rate and yet run at half of it, so the highest is the highest that
- * is also measured. A faster RAM must not cost the CPU's speed either.
+ * is also measured. A faster RAM must not cost the CPU's speed either. Without a charger
+ * it does, so a charger that comes later is a reason to try again.
  *
  * When Sky-OC runs, it is asked for these rates, because it puts back what others set.
  *
@@ -45,6 +46,10 @@ private:
 	/* Tries the CPU's rates from the usual one up and keeps the highest real one, then
 	 * the RAM's as long as the CPU stays as fast. */
 	[[nodiscard]] std::string choose();
+	/* Its second part. `good`: the CPU has its speed with the RAM as it is. */
+	[[nodiscard]] std::string choose_ram(bool good);
+	/* Tries higher rates again when a charger has come. */
+	[[nodiscard]] std::string check_charger();
 	/* Goes back a step when the CPU no longer keeps the rate it has. */
 	[[nodiscard]] std::string check_cpu();
 	/* In the dock only. */
@@ -63,6 +68,9 @@ private:
 	std::uint32_t cpu_rate_{}, ram_rate_{};
 	std::uint64_t measured_at_{};
 	int slow_{};
+	bool has_charger_{};
+	unsigned tries_{}; /* that are left for this charger */
+	std::uint64_t looked_at_{}, try_at_{};
 	std::uint32_t configuration_{};
 	std::uint64_t set_at_{};
 	unsigned losses_{};
