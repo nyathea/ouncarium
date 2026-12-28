@@ -2,21 +2,26 @@
 /* Boots the kernel on arm64 Linux, to try things without a console.
  *   boot [--jit [--compile-after N]] [--cpus N] [--ram MiB]
  *        [--ahead FILE [--ahead-after SECONDS]] [--at ADDRESS] [--gpu DRIVER]
- *        [--picture FILE] [--net]
+ *        [--picture FILE] [--net] [--screen WIDTHxHEIGHT] [--shell FILE]
  *        vmlinux [kernel options...]
  * host/port/tiering.hpp has the setting of the JIT.
  * DRIVER is one of Mesa's (runtime/graphics/screen_linux.cpp), or "blank" to draw
  * nothing. FILE gets the last picture, as RGBA pixels, once a second.
  * --ahead names a file of tools/make-aot.py, which comes two seconds after the start,
  * or --ahead-after seconds: on the console it comes late too.
+ * --shell runs a script in Android as "adb shell" does, when Android is up, and prints
+ * what it says.
  * SIGTERM presses the machine's power button.
  * As on the console, no page of memory is both writable and executable. */
 #include "host/port/ahead_code.hpp"
 #include "host/port/tiering.hpp"
+#include "runtime/adb/shell.hpp"
 #include "runtime/devices/gpu.hpp"
 #include "runtime/devices/network.hpp"
+#include "runtime/devices/socket.hpp"
 #include "runtime/kernel/image.hpp"
 #include "runtime/kernel/run.hpp"
+#include "uml_ounce_host.h"
 
 #include <chrono>
 #include <csignal>
@@ -29,6 +34,7 @@
 #include <mutex>
 #include <string>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <thread>
 #include <ucontext.h>
 #include <unistd.h>
@@ -126,6 +132,64 @@ private:
 	unsigned long count_{};
 };
 
+/* Runs a script in Android when that is up. Everything stays until the program ends. */
+class AndroidShell final {
+public:
+	explicit AndroidShell(const char *path)
+	{
+		std::ifstream stream{path, std::ios::binary};
+		script_ = "until [ \"$(getprop sys.boot_completed)\" = 1 ]; do sleep 1; done\n" +
+			std::string{std::istreambuf_iterator<char>{stream}, {}} + "\necho done\n";
+		auto socket = std::make_unique<ouncarium::devices::Socket>();
+		socket_ = socket.get();
+		ouncarium::devices::add(std::move(socket));
+		std::thread{[this] { run(); }}.detach();
+	}
+	[[nodiscard]] std::string option() const
+	{
+		return "androidboot.kernarium.adb_key=" + key_.public_text();
+	}
+
+private:
+	static constexpr unsigned long long second = 1'000'000'000;
+	class Call final : public ouncarium::adb::Line {
+	public:
+		explicit Call(ouncarium::devices::Socket &socket) : socket_{socket} {}
+		~Call() override { socket_.hang_up(); }
+		bool send(std::string_view bytes) override { return socket_.send(bytes, until_); }
+		std::optional<std::string> receive(std::size_t length) override
+		{
+			return socket_.receive(length, until_);
+		}
+
+	private:
+		ouncarium::devices::Socket &socket_;
+		const unsigned long long until_{ounce_monotonic_ns() + 600 * second};
+	};
+	void run()
+	{
+		/* adbd starts late, and Android starts it a second time. */
+		for (;;) {
+			std::this_thread::sleep_for(std::chrono::milliseconds{500});
+			if (!socket_->call(ouncarium::adb::port, ounce_monotonic_ns() + second))
+				continue;
+			Call call{*socket_};
+			const auto said = ouncarium::adb::run(call, key_, script_);
+			if (!said || !said->ends_with("done\n"))
+				continue;
+			std::fprintf(stderr, "== shell\n%s== end of shell\n", said->c_str());
+			return;
+		}
+	}
+
+	const ouncarium::adb::Key key_{[](std::span<std::byte> bytes) {
+		if (getrandom(bytes.data(), bytes.size(), 0) != static_cast<ssize_t>(bytes.size()))
+			std::abort();
+	}};
+	std::string script_;
+	ouncarium::devices::Socket *socket_{};
+};
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -137,6 +201,8 @@ int main(int argc, char **argv)
 	const char *ahead{};
 	std::chrono::seconds ahead_after{2};
 	bool network = false;
+	const char *script{};
+	ouncarium::devices::ScreenSize screen = ouncarium::devices::console_screen;
 	int index = 1;
 	for (; index < argc && std::strncmp(argv[index], "--", 2) == 0; ++index) {
 		const std::string_view option{argv[index]};
@@ -162,13 +228,18 @@ int main(int argc, char **argv)
 			picture = new PictureFile{argv[++index]};
 		else if (option == "--net")
 			network = true;
+		else if (option == "--shell" && index + 1 < argc)
+			script = argv[++index];
+		else if (option == "--screen" && index + 1 < argc &&
+				std::sscanf(argv[index + 1], "%ux%u", &screen.width, &screen.height) == 2)
+			++index;
 		else
 			break;
 	}
 	if (index >= argc) {
 		std::fprintf(stderr, "usage: boot [--jit [--compile-after N]] "
 			"[--cpus N] [--ram MiB] [--ahead FILE [--ahead-after SECONDS]] [--at ADDRESS] [--gpu DRIVER] "
-			"[--picture FILE] [--net] vmlinux [kernel options...]\n");
+			"[--picture FILE] [--net] [--screen WIDTHxHEIGHT] [--shell FILE] vmlinux [kernel options...]\n");
 		return 125;
 	}
 	/* Android's rules know the graphics card as the first device. */
@@ -181,8 +252,7 @@ int main(int argc, char **argv)
 			});
 		if (renderer == nullptr)
 			return 125;
-		devices::add(std::make_unique<devices::Gpu>(devices::ScreenSize{1280, 720},
-			std::move(renderer)));
+		devices::add(std::make_unique<devices::Gpu>(screen, std::move(renderer)));
 	}
 	if (network)
 		ouncarium::devices::add(std::make_unique<ouncarium::devices::Network>(
@@ -190,6 +260,8 @@ int main(int argc, char **argv)
 	std::ifstream stream{argv[index++], std::ios::binary};
 	const std::vector<char> file{std::istreambuf_iterator<char>{stream}, {}};
 	options.arguments.assign(argv + index, argv + argc);
+	if (script != nullptr)
+		options.arguments.push_back((new AndroidShell{script})->option());
 
 	const ouncarium::KernelImage image{std::as_bytes(std::span{file})};
 	if (!image.failure().empty() || image.bytes() > ram) {

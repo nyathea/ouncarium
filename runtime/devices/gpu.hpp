@@ -18,6 +18,8 @@ struct ScreenSize final {
 	unsigned width{};
 	unsigned height{};
 };
+/* The console's own, in the hand. */
+constexpr ScreenSize console_screen{1920, 1080};
 
 class Gpu final : public Device {
 public:

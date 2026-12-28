@@ -1104,6 +1104,8 @@ bool prepare_android(Choice &choice)
 	 * marks to find programs that do the same. The code made ahead of time is quicker
 	 * for addresses without a mark. */
 	choice.arguments.push_back("sysctl.abi.tagged_addr_disabled=1");
+	/* Dots per inch: everything is as large as with 213, Android's own guess, at 1280x720. */
+	choice.arguments.push_back("androidboot.lcd_density=320");
 	programs.emplace(android_programs, android_programs_done, new_disk, takes_apps());
 	if (programs->needed())
 		choice.arguments.push_back(programs->option());
@@ -1112,7 +1114,7 @@ bool prepare_android(Choice &choice)
 	/* Without the GPU, Android's log still says a lot. */
 	const bool draws = open_graphics();
 	/* The guest's rules for the graphics card are for the first device. */
-	auto card = std::make_unique<Gpu>(ScreenSize{1280, 720},
+	auto card = std::make_unique<Gpu>(console_screen,
 		draws ? renderer : ouncarium::graphics::make_blank_renderer());
 	graphics_card = card.get();
 	add(std::move(card));

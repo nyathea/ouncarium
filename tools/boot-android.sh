@@ -5,8 +5,9 @@
 # apps/linux/boot.cpp has the boot options; --jit --cpus 6 --ram 4096 unless given. Android's
 # log comes with the kernel option logcat=I. The disk that Android writes to is
 # build/linux/data.img; delete it for a new Android. The last picture is in
-# build/linux/picture.rgba: tools/picture.py build/linux/picture.rgba 1280 picture.png
+# build/linux/picture.rgba: tools/picture.py build/linux/picture.rgba 1920 picture.png
 #   OUNCARIUM_DRIVER   what draws: llvmpipe (unless given), softpipe, zink or blank
+#   OUNCARIUM_DENSITY  dots per inch, 320 unless given
 #   OUNCARIUM_TIMEOUT  the power button is pressed after so many seconds, 120 unless given
 # tools/build-linux.sh makes the program.
 set -e
@@ -46,4 +47,5 @@ exec docker run --rm -i -e LD_LIBRARY_PATH=/build/linux/vulkan --security-opt se
 	timeout -s TERM -k 20 "${OUNCARIUM_TIMEOUT:-120}" \
 	/build/linux/boot --gpu "${OUNCARIUM_DRIVER:-llvmpipe}" --picture /build/linux/picture.rgba --net \
 	$before /build/kernel/vmlinux console=ttyS0 $(cat "$android/options.txt") \
+	androidboot.lcd_density="${OUNCARIUM_DENSITY:-320}" \
 	initrd=/card/system.img ubd0r=/card/system.img ubd1=/build/linux/data.img "$@"

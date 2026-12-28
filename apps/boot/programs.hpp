@@ -27,8 +27,10 @@ struct ProgramList final {
 /* Android's "USB debugging", without which it takes no apps from a PC. Android then still
  * asks its user about each PC. */
 enum class Debugging { leave, off, on };
-/* The shell's part of it. Its last line is "done" if Android took all of it. */
-std::string program_script(const ProgramList &list, Debugging debugging);
+/* The shell's part of it. Its last line is "done" if Android took all of it. With
+ * `larger_screen`, a disk from when Android had 1280x720 keeps the display size that its
+ * user chose: Android remembers it as dots per inch. */
+std::string program_script(const ProgramList &list, Debugging debugging, bool larger_screen);
 
 class Programs final {
 public:

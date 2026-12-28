@@ -159,6 +159,8 @@ them.
   with a socket of the program's. It reaches what the console reaches, but not the console itself. No IPv6 and no multicast.
 - **Apps from a PC:** while that is on, the router puts port 5555 of the console through to Android's `adbd`. Android's own check of
   keys stays on.
+- **Android's screen** has the console's 1920x1080 (`console_screen` in `gpu.hpp`) and 320 dots per inch, so everything is as
+  large as it was with 1280x720. A display size that the user chose then is changed to match, once (`programs.cpp`).
 - **Touch** (`touchscreen.cpp`): read every 4 ms. Once per picture was too seldom, and Android left pictures out. No finger that comes
   or leaves is lost.
 - **Battery** (`battery.cpp`): the charge that the console's own menu shows.

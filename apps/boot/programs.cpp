@@ -33,7 +33,9 @@ const std::string_view usual_programs =
 namespace {
 
 constexpr std::size_t most_programs = 50;
-/* The last of what Android was told. */
+/* The first of what Android was told, since it has all of the console's pixels. */
+constexpr std::string_view screen_line = "screen 1920x1080\n";
+/* And the last. */
 constexpr std::string_view apps_line = "apps from a PC\n";
 
 /* The names end up in a command of the guest's. */
@@ -80,7 +82,7 @@ ProgramList ProgramList::parse(std::string_view text)
 	return list;
 }
 
-std::string program_script(const ProgramList &list, Debugging debugging)
+std::string program_script(const ProgramList &list, Debugging debugging, bool larger_screen)
 {
 	/* Not before Android is up: the parts of it that hear of a change are not ready
 	 * earlier, and fill the log with errors. What is so already stays as it is, because
@@ -98,6 +100,13 @@ std::string program_script(const ProgramList &list, Debugging debugging)
 		script += "set_to off " + name + "\n";
 	for (const auto &name : list.on)
 		script += "set_to on " + name + "\n";
+	/* The mark is on Android's disk and comes first, so that this never happens twice. */
+	if (larger_screen)
+		script += "if [ \"$(settings get global ouncarium_screen </dev/null)\" != 1080 ]; then\n"
+			"settings put global ouncarium_screen 1080 </dev/null\n"
+			"d=$(settings get secure display_density_forced </dev/null)\n"
+			"case \"$d\" in ''|null|*[!0-9]*) ;; *) wm density $((d * 3 / 2)) </dev/null\n"
+			"echo \"display size: $d is now $((d * 3 / 2)) dots per inch\";; esac; fi\n";
 	/* A change starts adbd again and ends this very script, and the next try gets past it. */
 	if (debugging != Debugging::leave) {
 		const std::string value = debugging == Debugging::on ? "1" : "0";
@@ -170,6 +179,7 @@ Programs::Programs(const char *list_path, const char *done_path, bool new_disk,
 		write_text(list_path, text);
 	}
 	const auto list = ProgramList::parse(text);
+	summary_ = screen_line;
 	for (const auto &name : list.off)
 		summary_ += name + '\n';
 	for (const auto &name : list.on)
@@ -182,7 +192,7 @@ Programs::Programs(const char *list_path, const char *done_path, bool new_disk,
 	/* The user can have turned it off since, so each start looks. */
 	if (summary_ != before || takes_apps)
 		script_ = program_script(list, takes_apps ? Debugging::on :
-			took_apps ? Debugging::off : Debugging::leave);
+			took_apps ? Debugging::off : Debugging::leave, !before.starts_with(screen_line));
 }
 
 Programs::~Programs()
