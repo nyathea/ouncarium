@@ -80,7 +80,8 @@ venus() {
 # Only for its malloc, which host/horizon/heap.c builds in another way.
 libounce() {
 	checkout libounce https://github.com/ouncebrew/libounce.git \
-		03af07a739a9a3b48704500cffcd6155692cc194 "$root/build/libounce"
+		03af07a739a9a3b48704500cffcd6155692cc194 "$root/build/libounce" \
+		"$root"/patches/libounce/*.patch
 }
 
 ffmpeg() {

@@ -22,6 +22,7 @@ void ouncarium_describe_heap(char *text, size_t size)
 		{MI_CBIN_OTHER, "large"},
 		{MI_CBIN_MEDIUM, "medium"},
 		{MI_CBIN_SMALL, "small"},
+		{MI_CBIN_HUGE, "ends of huge blocks"},
 	};
 	size_t sections[MI_CBIN_COUNT] = {0}, slices[MI_CBIN_COUNT] = {0}, longest[MI_CBIN_COUNT] = {0};
 	mi_subproc_t *const subproc = _mi_subproc_main();

@@ -100,12 +100,12 @@ void find_room(std::size_t bytes) noexcept
 	const std::size_t free = heapGetFreeSize();
 	bool has_block = true;
 	if (free >= (was_short ? enough : little)) {
-		/* It can be free in small pieces only. */
-		if (bytes >= large || was_short) {
-			void *const piece = std::malloc(block + alignment);
-			has_block = piece != nullptr;
-			std::free(piece);
-		}
+		/* It can be free in small pieces only. Without the line of assembly the compiler leaves
+		 * both calls out, and says that there is a block. */
+		void *const piece = std::malloc(block + alignment);
+		asm volatile("" : : "r"(piece) : "memory");
+		has_block = piece != nullptr;
+		std::free(piece);
 		if (has_block) {
 			if (was_short) {
 				heap_is_short.store(false, std::memory_order_relaxed);

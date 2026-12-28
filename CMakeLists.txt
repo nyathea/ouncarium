@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.25)
 project(ouncarium LANGUAGES C CXX ASM)
 
 # The day of the build: 20261228.0 for a release, 20261228-test1 before it.
-set(OUNCARIUM_VERSION 20261228-test3)
+set(OUNCARIUM_VERSION 20261228-test4)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -440,7 +440,7 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
             -c ${PROJECT_SOURCE_DIR}/host/horizon/heap.c -o ${_heap}
         COMMAND ${DEVKITA64}/bin/aarch64-none-elf-objcopy --wildcard --localize-symbol=mi_* --localize-symbol=_mi_*
             --localize-symbol=__mi_* ${_heap}
-        DEPENDS host/horizon/heap.c ${_nx}/source/switch2/malloc/malloc.c
+        DEPENDS host/horizon/heap.c ${_nx}/source/switch2/malloc/malloc.c ${_nx}/external/mimalloc/src/bitmap.c
         VERBATIM
     )
 

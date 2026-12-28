@@ -1,0 +1,36 @@
+Of a block above 32 MiB the last section of 32 MiB is mostly free, and nothing could use that:
+in Ouncarium about 200 MiB.
+
+diff --git a/nx/external/mimalloc/src/bitmap.c b/nx/external/mimalloc/src/bitmap.c
+index 238c4d4..daf2cd6 100644
+--- a/nx/external/mimalloc/src/bitmap.c
++++ b/nx/external/mimalloc/src/bitmap.c
+@@ -1793,6 +1793,17 @@ bool mi_bbitmap_is_xsetN(mi_xset_t set, mi_bbitmap_t* bbitmap, size_t idx, size_
+ 
+ typedef bool (mi_bchunk_try_find_and_clear_fun_t)(mi_bchunk_t* chunk, size_t n, size_t* idx, bool* did_temp_clear_bits);
+ 
++// The bin to look in after `ibin`. A SMALL never goes in an OTHER, MEDIUM, or LARGE chunk, to reduce
++// fragmentation. What is left of the last chunk of a HUGE block is for OTHER, which can fill most of it,
++// and for the rest only when nothing else is left.
++static inline int mi_chunkbin_next(int ibin, int bbin) {
++  if (bbin == MI_CBIN_OTHER) {
++    return (ibin == bbin ? MI_CBIN_HUGE : ibin == MI_CBIN_HUGE ? MI_CBIN_NONE : ibin + 1);
++  }
++  return (ibin == bbin ? MI_CBIN_NONE : ibin == MI_CBIN_NONE ? MI_CBIN_HUGE :
++          ibin == MI_CBIN_HUGE ? MI_CBIN_COUNT : ibin + 1);
++}
++
+ // Go through the bbitmap and for every sequence of `n` set bits, call the visitor function.
+ // If it returns `true` stop the search.
+ //
+@@ -1835,9 +1846,7 @@ static bool mi_bbitmap_try_find_and_clear_generic(mi_bbitmap_t* bbitmap, size_t
+     // this picks the best bin only within a cmap entry (~ 1GiB address space), but avoids multiple
+     // iterations through all entries.
+     mi_assert_internal(bbin < MI_CBIN_NONE);
+-    for (mi_chunkbin_t ibin = MI_CBIN_SMALL; ibin <= MI_CBIN_NONE;
+-          // skip from bbin to NONE (so, say, a SMALL will never be placed in a OTHER, MEDIUM, or LARGE chunk to reduce fragmentation)
+-          ibin = (ibin == bbin ? MI_CBIN_NONE : mi_chunkbin_inc(ibin)))
++    for (int ibin = MI_CBIN_SMALL; ibin <= MI_CBIN_NONE; ibin = mi_chunkbin_next(ibin, bbin))
+     {
+       mi_assert_internal(ibin < MI_CBIN_COUNT);
+       const mi_bfield_t cmap_bin = cmap_bins[ibin];

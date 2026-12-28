@@ -326,6 +326,8 @@ bool Virgl::create_blob(std::uint32_t context, std::uint32_t resource, std::uint
  * of its own that is neither. */
 venus::Block *Virgl::lend(std::uint32_t resource)
 {
+	/* A window's, most of the time. */
+	venus::find_room(std::size_t{8} << 20);
 	const std::lock_guard lock{mutex_};
 	const auto found = resources_.find(resource);
 	if (found == resources_.end())
@@ -472,6 +474,9 @@ bool Virgl::submit(std::uint32_t context, std::span<const std::uint32_t> words)
 
 bool Virgl::transfer(std::uint32_t context, const Transfer &transfer)
 {
+	/* What passes through a copy of its own needs that much twice. */
+	venus::find_room(std::size_t{4} * std::min(transfer.box.width, 16384U) *
+		std::min(transfer.box.height, 16384U) * std::min(transfer.box.depth, 2048U));
 	const std::lock_guard lock{mutex_};
 	const auto resource = resources_.find(transfer.resource);
 	if (resource == resources_.end())
