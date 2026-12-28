@@ -44,14 +44,14 @@ if [ "$host" = horizon ]; then
 	library=$mesa/ouncevk/lib/libouncevk.a
 	mkdir -p "$mesa/ouncevk/lib"
 	cp "$devkitpro/portlibs/switch2/lib/libouncevk.a" "$library.new" 2>/dev/null || : > "$library.new"
-	if ! echo "$sum  $library.new" | shasum -a 256 -c - > /dev/null 2>&1; then
+	if ! echo "$sum  $library.new" | sha256 -c - > /dev/null 2>&1; then
 		package=ouncevk-$version-1-any.pkg.tar.zst
 		mkdir -p "$root/build/downloads"
 		curl -fL --progress-bar -o "$root/build/downloads/$package" \
 			"https://github.com/ouncebrew/ouncevk/releases/download/$version/$package"
 		zstd -dcq "$root/build/downloads/$package" |
 			tar -xOf - opt/devkitpro/portlibs/switch2/lib/libouncevk.a > "$library.new"
-		echo "$sum  $library.new" | shasum -a 256 -c - > /dev/null || fail "$package is not the one expected"
+		echo "$sum  $library.new" | sha256 -c - > /dev/null || fail "$package is not the one expected"
 	fi
 	python3 -I "$root/tools/ouncevk-memory.py" "$library.new"
 	# Its large blocks can be RAM that Linux lends (runtime/venus/borrow_horizon.cpp), and its
@@ -73,10 +73,10 @@ mkdir -p "$mesa/tools"
 cp "$root/tools/glslang-preamble.py" "$mesa/tools/glslangValidator"
 chmod +x "$mesa/tools/glslangValidator"
 # shellcheck disable=SC2086
-docker run --rm -v "$mesa:/m" -v "$devkitpro/libounce:/ounce-nx:ro" -w /m/src "$image" sh -c '
+contained -v "$mesa:/m" -v "$devkitpro/libounce:/ounce-nx:ro" -w /m/src -- sh -c '
 	set -e
 	export PATH=/m/tools:$PATH
 	host=$1 targets=$2
 	shift 2
 	[ -f "/m/$host/build.ninja" ] || meson setup "/m/$host" /m/src "$@"
-	ninja -C "/m/$host" -j "${JOBS:-$(nproc)}" $targets' sh "$host" "$targets" $options < /dev/null
+	ninja -C "/m/$host" -j "${JOBS:-$(nproc)}" $targets' sh "$host" "$targets" $options

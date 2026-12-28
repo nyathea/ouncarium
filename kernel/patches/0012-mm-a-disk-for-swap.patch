@@ -1,0 +1,103 @@
+mm: a disk for swap that user space does not know of
+
+swap_disk=MAJOR:MINOR is turned on after the first swap of user space.
+
+diff --git a/mm/swapfile.c b/mm/swapfile.c
+index cd412ba..f10968f 100644
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -3459,7 +3459,25 @@ static struct swap_cluster_info *setup_clusters(struct swap_info_struct *si,
+ 	return ERR_PTR(err);
+ }
+ 
+-SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
++/*
++ * swap_disk=MAJOR:MINOR names a disk for swap that user space does not know of.
++ * It follows the first swap that user space turns on, and comes after that:
++ * whoever turns on zram fills that first.
++ */
++static dev_t swap_disk;
++
++static int __init swap_disk_setup(char *text)
++{
++	unsigned int major, minor;
++
++	if (sscanf(text, "%u:%u", &major, &minor) == 2)
++		swap_disk = MKDEV(major, minor);
++	return 1;
++}
++__setup("swap_disk=", swap_disk_setup);
++
++/* Without a specialfile it is the disk dev. */
++static int do_swapon(const char __user *specialfile, dev_t dev, int swap_flags)
+ {
+ 	struct swap_info_struct *si;
+ 	struct filename *name;
+@@ -3479,12 +3497,6 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
+ 	struct inode *inode = NULL;
+ 	bool inced_nr_rotate_swap = false;
+ 
+-	if (swap_flags & ~SWAP_FLAGS_VALID)
+-		return -EINVAL;
+-
+-	if (!capable(CAP_SYS_ADMIN))
+-		return -EPERM;
+-
+ 	if (!swap_avail_heads)
+ 		return -ENOMEM;
+ 
+@@ -3495,13 +3507,17 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
+ 	INIT_WORK(&si->discard_work, swap_discard_work);
+ 	INIT_WORK(&si->reclaim_work, swap_reclaim_work);
+ 
+-	name = getname(specialfile);
++	name = specialfile ? getname(specialfile) : getname_kernel("swap_disk");
+ 	if (IS_ERR(name)) {
+ 		error = PTR_ERR(name);
+ 		name = NULL;
+ 		goto bad_swap;
+ 	}
+-	swap_file = file_open_name(name, O_RDWR | O_LARGEFILE | O_EXCL, 0);
++	if (specialfile)
++		swap_file = file_open_name(name, O_RDWR | O_LARGEFILE | O_EXCL, 0);
++	else
++		swap_file = bdev_file_open_by_dev(dev, BLK_OPEN_READ | BLK_OPEN_WRITE,
++						  si, NULL);
+ 	if (IS_ERR(swap_file)) {
+ 		error = PTR_ERR(swap_file);
+ 		swap_file = NULL;
+@@ -3722,6 +3738,34 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
+ 	return error;
+ }
+ 
++SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
++{
++	dev_t disk;
++	int error;
++
++	if (swap_flags & ~SWAP_FLAGS_VALID)
++		return -EINVAL;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
++	/* do_swapon() would take that for the disk. */
++	if (!specialfile)
++		return -EFAULT;
++
++	error = do_swapon(specialfile, 0, swap_flags);
++	if (error)
++		return error;
++
++	disk = xchg(&swap_disk, 0);
++	if (disk) {
++		error = do_swapon(NULL, disk, 0);
++		if (error)
++			pr_err("swap_disk: %d\n", error);
++	}
++	return 0;
++}
++
+ void si_swapinfo(struct sysinfo *val)
+ {
+ 	unsigned int type;

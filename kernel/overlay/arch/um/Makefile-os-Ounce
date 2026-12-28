@@ -8,16 +8,19 @@
 # kernel image therefore runs on both.
 OUNCE_INCLUDE := $(srctree)/arch/um/os-Ounce/include
 
+# Some builds of clang call functions of a library for atomics, and there is none here.
+OUNCE_FLAGS := -ffixed-x18 -mno-outline-atomics
+
 # The software MMU and in-process execution are the ones Kernarium made for
 # Darwin, and are selected by the same symbol.
-USER_CFLAGS += --target=aarch64-unknown-linux-gnu -ffixed-x18 -U__linux__ \
+USER_CFLAGS += --target=aarch64-unknown-linux-gnu $(OUNCE_FLAGS) -U__linux__ \
 	-DUML_HOST_OUNCE -nostdinc -isystem $(OUNCE_INCLUDE) \
 	-I$(srctree)/arch/um/os-Ounce/host \
 	-I$(srctree)/arch/um/os-Darwin \
 	-idirafter $(objtree)/arch/arm64/include/generated/uapi \
 	-idirafter $(srctree)/arch/arm64/include/uapi \
 	-idirafter $(srctree)/include/uapi
-KBUILD_CFLAGS += -ffixed-x18 -DUML_HOST_DARWIN -DUML_HOST_OUNCE
+KBUILD_CFLAGS += $(OUNCE_FLAGS) -DUML_HOST_DARWIN -DUML_HOST_OUNCE
 KBUILD_CPPFLAGS += -DUML_HOST_DARWIN -DUML_HOST_OUNCE
 DEV_NULL_PATH = \"/dev/null\"
 UML_LDLIBS :=

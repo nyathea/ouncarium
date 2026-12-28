@@ -39,7 +39,7 @@ download() {
 		curl -fL --progress-bar -o "$3.part" "$1"
 		mv "$3.part" "$3"
 	fi
-	echo "$2  $3" | shasum -a 256 -c - > /dev/null ||
+	echo "$2  $3" | sha256 -c - > /dev/null ||
 		fail "$3 is not the file that is expected. Delete it and try again."
 }
 
@@ -94,13 +94,15 @@ ffmpeg() {
 	done_with source-ffmpeg
 }
 
-# Linux is on a disk image, because it has files whose names differ only by letter case, and
-# a Mac's disk does not tell those apart.
+# On a Mac, Linux is on a disk image, because it has files whose names differ only by letter
+# case, and a Mac's disk does not tell those apart.
 linux() {
 	kernarium
 	version=6.18.67
 	tree=$root/build/kernel-tree
-	if [ -f "$tree.sparseimage" ] && [ ! -e "$tree/src/Makefile" ]; then
+	mac=
+	[ "$(uname -s)" != Darwin ] || mac=1
+	if [ "$mac" ] && [ -f "$tree.sparseimage" ] && [ ! -e "$tree/src/Makefile" ]; then
 		mkdir -p "$tree"
 		hdiutil attach "$tree.sparseimage" -mountpoint "$tree" -nobrowse > /dev/null
 	fi
@@ -112,10 +114,10 @@ linux() {
 		download "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$version.tar.xz" \
 			5101aecb9198c8153f6915b5f5186333b8e5f01b7f19ae465f39c14dc3a0a54c "$archive"
 		echo "linux: unpacking (some minutes)"
-		if [ ! -f "$tree.sparseimage" ]; then
+		mkdir -p "$tree"
+		if [ "$mac" ] && [ ! -f "$tree.sparseimage" ]; then
 			hdiutil create -quiet -size 24g -type SPARSE -fs "Case-sensitive APFS" \
 				-volname ouncarium-kernel "$tree.sparseimage"
-			mkdir -p "$tree"
 			hdiutil attach "$tree.sparseimage" -mountpoint "$tree" -nobrowse > /dev/null
 		fi
 		rm -rf "${tree:?}/src"

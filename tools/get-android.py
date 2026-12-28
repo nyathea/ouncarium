@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Gets Android for Ouncarium from GitHub, and makes the folder that goes on the SD card:
+"""Gets Android from GitHub, as the program does on the console (apps/boot/android.cpp). This is
+for work on it without a console (tools/boot-android.sh, tools/convert-android.py), or for a
+console without a network:
 
-  python3 get-android.py                  in build/sdcard
-  python3 get-android.py /Volumes/SWITCH  on the SD card itself
+  python3 tools/get-android.py                  in build/sdcard
+  python3 tools/get-android.py /Volumes/SWITCH  on the SD card itself
 
 Android is the LineageOS that the Kernarium project builds and publishes. This works on
 macOS, Linux and Windows, and needs Python 3.9 or newer and curl. It downloads 1.2 GB, which
 stay in build/downloads and may be deleted afterwards.
 
-  --disk GIB   the size of the disk that Android writes to (the console makes it at
-               Android's first start, and it needs that much room on the card)"""
+  --disk GIB   the size of the disk for tools/boot-android.sh; the console does not use it"""
 import argparse
 import hashlib
 import json
@@ -25,7 +26,7 @@ import tempfile
 import uuid
 import zlib
 
-ROOT = pathlib.Path(__file__).resolve().parent
+ROOT = pathlib.Path(__file__).resolve().parent.parent
 RELEASE = "lineage24-mainline6.18-4k-20261224-los24-r44"
 KERNARIUM = "https://github.com/imxieyi/Kernarium/releases/download/andarium-1.4/"
 OUNCARIUM = "https://github.com/nyathea/ouncarium/releases/download/android-los24-r44/"

@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Starts Android on arm64 Linux in a container, with what get-android.py put in build/sdcard:
+# Starts Android on arm64 Linux in a container, with what tools/get-android.py put in build/sdcard:
 #   tools/boot-android.sh [boot options --] [kernel options]
 # apps/linux/boot.cpp has the boot options; --jit --cpus 6 --ram 4096 unless given. Android's
 # log comes with the kernel option logcat=I. The disk that Android writes to is
@@ -14,7 +14,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/tools/common.sh"
 android=$root/build/sdcard/switch/ouncarium/android
 [ -x "$root/build/linux/boot" ] || fail "Run tools/build-linux.sh first."
-[ -f "$android/system.img" ] || fail "Run get-android.py first."
+[ -f "$android/system.img" ] || fail "Run tools/get-android.py first."
 before="--jit --cpus 6 --ram 4096"
 for argument in "$@"; do
 	if [ "$argument" = -- ]; then

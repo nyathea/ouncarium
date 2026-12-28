@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 cmake_minimum_required(VERSION 3.25)
-project(ouncarium VERSION 0.51.0 LANGUAGES C CXX ASM)
+project(ouncarium VERSION 0.52.0 LANGUAGES C CXX ASM)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -387,7 +387,8 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
     # The files that the program brings: the kernel, and two short videos for its test.
     set(_kernel ${PROJECT_SOURCE_DIR}/build/kernel/vmlinux)
     set(_files ${CMAKE_BINARY_DIR}/romfs)
-    set(_clips ${PROJECT_SOURCE_DIR}/runtime/video/clips/h264.clip ${PROJECT_SOURCE_DIR}/runtime/video/clips/vp9.clip)
+    set(_clips ${PROJECT_SOURCE_DIR}/runtime/video/clips/h264.clip ${PROJECT_SOURCE_DIR}/runtime/video/clips/vp9.clip
+        ${PROJECT_SOURCE_DIR}/apps/boot/certificates.pem)
     add_custom_command(
         OUTPUT ${_files}/vmlinux
         COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tools/check_svc.py ${_kernel}
@@ -399,23 +400,30 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
         VERBATIM
     )
 
+    # What unpacks a download. It is Linux's.
+    add_library(xz STATIC third_party/xz/xz_crc32.c third_party/xz/xz_dec_lzma2.c third_party/xz/xz_dec_stream.c)
+
     add_library(boot OBJECT
+        apps/boot/android.cpp
         apps/boot/battery.cpp
         apps/boot/clocks.cpp
         apps/boot/disk.cpp
         apps/boot/display.cpp
+        apps/boot/fetch.cpp
         apps/boot/internet.cpp
         apps/boot/main.cpp
+        apps/boot/partitions.cpp
         apps/boot/profile.cpp
         apps/boot/programs.cpp
         apps/boot/speaker.cpp
         apps/boot/speed.cpp
         apps/boot/touches.cpp
+        apps/boot/unpack.cpp
     )
     target_link_libraries(boot PUBLIC kernel_runtime terminal)
     set_property(SOURCE apps/boot/main.cpp APPEND PROPERTY COMPILE_DEFINITIONS "OUNCARIUM_VERSION=\"${PROJECT_VERSION_MINOR}\"")
 
-    set(_libraries graphics venus video kernel_runtime terminal engine_jit engine_cpu engine_memory engine_host)
+    set(_libraries xz graphics venus video kernel_runtime terminal engine_jit engine_cpu engine_memory engine_host)
     list(TRANSFORM _libraries REPLACE "(.+)" "$<TARGET_FILE:\\1>" OUTPUT_VARIABLE _library_files)
     add_custom_command(
         OUTPUT ${PROGRAM}.nro
@@ -425,7 +433,7 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
             -Wl,--wrap=pthread_create -Wl,--wrap=fcntl -Wl,--no-warn-rwx-segments
             $<TARGET_OBJECTS:boot> -Wl,--start-group ${_library_files} ${_archives} -Wl,--end-group
             -L${DEVKITPRO}/portlibs/switch2/lib -L${DEVKITPRO}/portlibs/switch/lib -L${LIBOUNCE}/lib
-            -lz -lkaihen -lnx -o ${PROGRAM}.elf
+            -lcurl -lz -lkaihen -lnx -o ${PROGRAM}.elf
         COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tools/check_svc.py ${PROGRAM}.elf
         COMMAND ${DEVKITPRO}/tools/bin/nacptool --create "Ouncarium" "Ouncarium" ${PROJECT_VERSION} ${PROGRAM}.nacp
         COMMAND

@@ -1,4 +1,4 @@
-# Apple clang compiles for the console, devkitA64's GCC driver links. GCC's
+# Clang compiles for the console, devkitA64's GCC driver links. GCC's
 # assembler cannot read the engine's assembly (LLVM macro dialect), and the
 # engine's C++ relies on clang attributes.
 set(CMAKE_SYSTEM_NAME Generic)
@@ -11,9 +11,15 @@ else()
     set(DEVKITPRO /opt/devkitpro)
 endif()
 set(DEVKITA64 ${DEVKITPRO}/devkitA64)
-set(CMAKE_C_COMPILER /usr/bin/clang)
-set(CMAKE_CXX_COMPILER /usr/bin/clang++)
-set(CMAKE_ASM_COMPILER /usr/bin/clang)
+# Apple's on a Mac, else that of the container.
+if(DEFINED ENV{OUNCARIUM_CLANG})
+    set(_clang $ENV{OUNCARIUM_CLANG})
+else()
+    set(_clang /usr/bin/clang)
+endif()
+set(CMAKE_C_COMPILER ${_clang})
+set(CMAKE_CXX_COMPILER ${_clang}++)
+set(CMAKE_ASM_COMPILER ${_clang})
 foreach(_lang C CXX ASM)
     set(CMAKE_${_lang}_COMPILER_TARGET aarch64-none-elf)
 endforeach()

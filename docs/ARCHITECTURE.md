@@ -87,9 +87,15 @@ on the console and in the container on the Mac.
 
 ### Android
 
-The image is Kernarium's build, unchanged. `get-android.py` takes its kernel options from the release, without `audit=1`,
-which would log every system call that SELinux looks at. The data disk is made on the console, by a recipe with the partition
-table and zeros for the start of each partition.
+The image is Kernarium's build, unchanged. The program gets it from the release on GitHub (`apps/boot/android.cpp`), unpacks
+it while it comes in and compares its SHA-256. `fetch.cpp` asks GitHub again at the same place when the connection breaks. The
+kernel's options are the release's, without `audit=1`, which would log every system call that SELinux looks at.
+
+- **The data disk** (`apps/boot/partitions.cpp`) is a partition table and zeros for the start of each partition. To make it larger, the
+  program makes the file larger, then writes the table at its end and then the one at its start, so one of the two is good at
+  any time. Android makes the file system larger itself: it runs `resize2fs` at each start.
+- **Swap** is a third disk. Android does not know of it: the kernel turns it on when Android has turned on its compressed swap in RAM
+  (`kernel/patches/0012`), so it is used when that is full.
 
 - SELinux's rules know the graphics card and the battery by their places, so they must be the first two devices.
 - With the kernel option `logcat=I` the kernel prints Android's log (`os-Ounce/logcat.c`).

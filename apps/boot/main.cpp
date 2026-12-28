@@ -4,6 +4,7 @@
  * The log of what runs goes to the SD card. A start that hangs can be ended by a fault
  * made on purpose: kaiHEN's crash report then has the place where every thread is.
  * tools/symbolize.py names both. */
+#include "android.hpp"
 #include "battery.hpp"
 #include "clocks.hpp"
 #include "disk.hpp"
@@ -73,8 +74,8 @@ constexpr const char *version = OUNCARIUM_VERSION;
 constexpr const char *directory = "sdmc:/switch/ouncarium";
 /* Its name before version 51. */
 constexpr const char *old_directory = "sdmc:/switch/ouncedroid";
-/* What get-android.py puts together, and the disk that Android writes
- * to. */
+/* What AndroidDownload puts together, and the disk that Android writes to. */
+constexpr const char *android_directory = "sdmc:/switch/ouncarium/android";
 constexpr const char *android_system = "sdmc:/switch/ouncarium/android/system.img";
 constexpr const char *android_options = "sdmc:/switch/ouncarium/android/options.txt";
 /* Which of its programs are turned off, and what it was told of that last. */
@@ -85,8 +86,9 @@ constexpr const char *android_programs_done = "sdmc:/switch/ouncarium/android/of
 constexpr const char *android_gpu_memory = "sdmc:/switch/ouncarium/android/gpu-memory.txt";
 /* There while a PC may install apps. */
 constexpr const char *android_apps = "sdmc:/switch/ouncarium/android/pc-apps.on";
-constexpr const char *android_recipe = "sdmc:/switch/ouncarium/android/data.recipe";
 constexpr const char *android_data = "sdmc:/switch/ouncarium/android/data.img";
+/* There while Linux may move memory to the SD card. */
+constexpr const char *android_swap = "sdmc:/switch/ouncarium/android/swap.img";
 /* The code of Android's libraries, made ahead of time. Android starts without it too. */
 constexpr const char *android_code = "sdmc:/switch/ouncarium/android/aot.bin";
 constexpr const char *android_disks[] = {
@@ -94,6 +96,16 @@ constexpr const char *android_disks[] = {
 	"ubd0rt=/sdmc/switch/ouncarium/android/system.img",
 	"ubd1dt=/sdmc/switch/ouncarium/android/data.img",
 };
+/* The numbers are those that Linux knows the third disk by (kernel/patches/0012). */
+constexpr const char *swap_options[] = {
+	"ubd2dt=/sdmc/switch/ouncarium/android/swap.img",
+	"swap_disk=98:32",
+};
+constexpr std::uint64_t gibibyte = std::uint64_t{1} << 30;
+/* GiB. */
+constexpr unsigned usual_disk = 8;
+constexpr unsigned disk_sizes[] = {8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256};
+constexpr unsigned swap_sizes[] = {0, 1, 2, 4, 6, 8};
 /* What the kernel prints when Android is up. */
 constexpr std::string_view android_is_up = "(sys.boot_completed=1)";
 /* Where Android listens for a PC, and the console for Android. */
@@ -568,7 +580,7 @@ u64 wait_for(u64 buttons)
 
 bool can_start(const Choice &choice)
 {
-	return !choice.android || has_disk(android_system);
+	return !choice.android || (has_disk(android_system) && has_disk(android_options));
 }
 
 bool takes_apps()
@@ -587,46 +599,202 @@ void set_takes_apps(bool on)
 		(void)close(file);
 }
 
-void show_menu()
+std::string gigabytes(std::uint64_t bytes)
 {
-	display.write("\x1b[H\x1b[J\x1b[1mOuncarium, version " +
-		std::string{version} + "\x1b[m\n\n");
+	char text[32];
+	std::snprintf(text, sizeof(text), "%.1f GB", static_cast<double>(bytes) / 1e9);
+	return text;
+}
+std::string size_of(std::uint64_t disk)
+{
+	return std::to_string(disk / gibibyte) + " GB";
+}
+
+void show_menu(const AndroidFiles &files)
+{
+	std::string text = "\x1b[H\x1b[J\x1b[1mOuncarium, version " + std::string{version} + "\x1b[m\n\n";
+	const auto line = [&text](std::string_view key, const std::string &what) {
+		text += "  ";
+		text += key;
+		text.append(key.size() < 5 ? 6 - key.size() : 1, ' ');
+		text += what + "\n";
+	};
+	const auto setting = [](const std::string &what, const std::string &value, const char *more = "") {
+		return what + ": \x1b[1m" + value + "\x1b[m" + more;
+	};
 	for (const Choice &choice : choices)
 		if (can_start(choice))
-			display.write(std::string{"  "} + choice.key +
-				std::string(std::strlen(choice.key) > 2 ? 2 : 4 - std::strlen(choice.key), ' ') +
-				choice.description + "\n");
-	display.write(fast_clocks ?
-		"  ZL  higher clocks for the CPU and the RAM: \x1b[1mon\x1b[m (warmer, and the battery "
-		"lasts less)\n" :
-		"  ZL  higher clocks for the CPU and the RAM: \x1b[1moff\x1b[m\n");
+			line(choice.key, choice.description);
+	if (files.missing_bytes != 0)
+		line("A", (files.system ? "get faster code for Android from GitHub, " :
+			"get Android from GitHub, ") + gigabytes(files.missing_bytes));
+	text += "\n";
+	const auto disk = disk_bytes(android_data), swap = disk_bytes(android_swap);
+	line("Y", setting("Android's disk", disk == 0 ? size_of(usual_disk * gibibyte) : size_of(disk),
+		disk == 0 ? ", made at the first start" : ""));
+	line("X", setting("swap on the SD card", swap == 0 ? "off" : size_of(swap)));
+	line("ZL", setting("higher clocks for the CPU and the RAM", fast_clocks ? "on" : "off",
+		fast_clocks ? " (warmer, and the battery lasts less)" : ""));
 	if (all_cpus() > few_cpus)
-		display.write("  Down  CPU cores for Android: \x1b[1m" + std::to_string(guest_cpus) +
-			"\x1b[m of " + std::to_string(all_cpus()) + "\n");
-	if (has_disk(android_system)) {
-		display.write(takes_apps() ?
-			"  Up  let a PC on your network install apps in Android: \x1b[1mon\x1b[m\n" :
-			"  Up  let a PC on your network install apps in Android: \x1b[1moff\x1b[m\n");
-	}
-	display.write("  +   leave\n\n");
-	if (has_disk(android_system) && takes_apps()) {
+		line("Down", setting("CPU cores for Android", std::to_string(guest_cpus),
+			(" of " + std::to_string(all_cpus())).c_str()));
+	if (files.system)
+		line("Up", setting("let a PC on your network install apps in Android", takes_apps() ? "on" : "off"));
+	line("+", "leave");
+	text += "\n";
+	if (files.system && takes_apps()) {
 		const std::string own = open_internet() ? own_address() : std::string{};
-		display.write(own.empty() ? "The console is not connected to a network now.\n\n" :
+		text += own.empty() ? "The console is not connected to a network now.\n\n" :
 			"When Android is up, on the PC: adb connect " + own +
-			"\nAndroid asks once whether it may. Then: adb install APP.apk\n\n");
+			"\nAndroid asks once whether it may. Then: adb install APP.apk\n\n";
 	}
-	if (!has_disk(android_system))
-		display.write("Android is not on the SD card: it belongs in "
-			"/switch/ouncarium/android. get-android.py gets it, on a computer.\n");
+	display.write(text);
+}
+
+/* Lets the user choose a number of GB. Nothing when the user wants none of them. */
+std::optional<unsigned> choose_size(const std::string &title, const std::string &help,
+	const std::vector<unsigned> &sizes, std::size_t at)
+{
+	for (;;) {
+		std::string text = "\x1b[H\x1b[J\x1b[1m" + title + "\x1b[m\n\n  ";
+		for (std::size_t index = 0; index < sizes.size(); ++index) {
+			const std::string size = sizes[index] == 0 ? "off" : std::to_string(sizes[index]) + " GB";
+			text += index == at ? "\x1b[7m " + size + " \x1b[m" : " " + size + " ";
+		}
+		text += "\n\n" + help + "\n\n  Left, Right  choose\n  A            take it\n  B            back\n\n"
+			"The SD card has " + gigabytes(free_bytes()) + " free.\n";
+		display.write(text);
+		const u64 pressed = wait_for(HidNpadButton_AnyLeft | HidNpadButton_AnyRight | HidNpadButton_A |
+			HidNpadButton_B);
+		if ((pressed & HidNpadButton_A) != 0)
+			return sizes[at];
+		if ((pressed & HidNpadButton_B) != 0 || pressed == 0)
+			return {};
+		if ((pressed & HidNpadButton_AnyRight) != 0)
+			at = std::min(at + 1, sizes.size() - 1);
+		else if (at > 0)
+			--at;
+	}
+}
+
+/* Says how something went that has no log. */
+void show_result(const std::string &trouble)
+{
+	if (trouble.empty())
+		return;
+	display.write("\nThat did not work: " + trouble + ".\nPress A to go on.\n");
+	(void)wait_for(HidNpadButton_A);
+}
+
+void change_disk()
+{
+	const auto now = disk_bytes(android_data);
+	std::vector<unsigned> sizes;
+	for (const unsigned size : disk_sizes)
+		if (size * gibibyte > now && size * gibibyte - now + spare_room <= free_bytes())
+			sizes.push_back(size);
+	if (sizes.empty()) {
+		display.write("\x1b[H\x1b[JThe SD card has no room for a larger disk (" + gigabytes(free_bytes()) +
+			" free). Press A to go on.\n");
+		(void)wait_for(HidNpadButton_A);
+		return;
+	}
+	const auto wanted = choose_size(now == 0 ? "How large should Android's disk be?" :
+		"Android's disk has " + size_of(now) + ". How large should it be?",
+		now == 0 ? "The file takes all of that on the SD card at once. It can be made larger later, but not smaller." :
+		"What is on it stays. It cannot be made smaller again. Android's next start takes longer.",
+		sizes, 0);
+	if (!wanted)
+		return;
+	display.write("\nOne moment. Do not turn the console off.\n");
+	(void)frame();
+	show_result(now == 0 ? make_android_disk(android_data, *wanted * gibibyte) :
+		enlarge_android_disk(android_data, *wanted * gibibyte));
+}
+
+void change_swap()
+{
+	const auto now = disk_bytes(android_swap) / gibibyte;
+	std::vector<unsigned> sizes;
+	for (const unsigned size : swap_sizes)
+		if (size <= now || (size - now) * gibibyte + spare_room <= free_bytes())
+			sizes.push_back(size);
+	const auto place = std::ranges::find(sizes, now);
+	const auto wanted = choose_size("How much of the SD card may Android use as memory?",
+		"When its RAM is full, Android moves what it has not used for long to the card. More apps stay open,\n"
+		"but coming back to them is slow, and writing wears the card. Android packs some of its\n"
+		"memory in the RAM already, and the card comes after that.",
+		sizes, place == sizes.end() ? 0 : static_cast<std::size_t>(place - sizes.begin()));
+	if (!wanted || *wanted == now)
+		return;
+	display.write("\nOne moment.\n");
+	(void)frame();
+	(void)unlink(android_swap);
+	if (*wanted != 0)
+		show_result(make_swap_disk(android_swap, *wanted * gibibyte));
+}
+
+/* False when the system wants the program to end. */
+bool download_android()
+{
+	/* What the menu had to say so far is for the log of what is started later. */
+	Log log;
+	log.open(std::string{directory} + "/linux-download.txt");
+	display.write("\x1b[H\x1b[J\x1b[1mGetting Android from GitHub\x1b[m\n\n"
+		"Leave the console on. Press B to stop.\n\n");
+	bool open_program = true;
+	std::string result = "The console has no network.";
+	if (open_internet()) {
+		log.add("version " + std::string{version} + ", " + describe_internet());
+		(void)appletSetAutoSleepDisabled(true);
+		AndroidDownload download{[&log](const std::string &text) { log.add(text); }};
+		u64 since = armGetSystemTick();
+		std::uint64_t before = 0;
+		for (;;) {
+			const auto now = download.progress();
+			if (now.finished)
+				break;
+			const double passed = static_cast<double>(armGetSystemTick() - since) /
+				static_cast<double>(armGetSystemTickFreq());
+			if (passed >= 1) {
+				char text[160];
+				std::snprintf(text, sizeof(text), "\r\x1b[K%3.0f%%, %.0f of %.0f MB, %.1f MB per second",
+					100.0 * static_cast<double>(now.done) / static_cast<double>(std::max<std::uint64_t>(now.all, 1)),
+					static_cast<double>(now.done) / 1e6, static_cast<double>(now.all) / 1e6,
+					static_cast<double>(now.done - before) / 1e6 / passed);
+				display.write(text);
+				before = now.done;
+				since = armGetSystemTick();
+			}
+			if (!frame()) {
+				open_program = false;
+				download.cancel();
+			}
+			if ((display.pressed() & HidNpadButton_B) != 0)
+				download.cancel();
+		}
+		result = download.result();
+		(void)appletSetAutoSleepDisabled(false);
+	}
+	log.add(result + "\n");
+	log.close();
+	if (open_program) {
+		display.write("\n\n" + result + "\nPress A to go on.\n");
+		open_program = wait_for(HidNpadButton_A) != 0;
+	}
+	return open_program;
 }
 
 /* Null when there is nothing to start. */
 const Choice *choose()
 {
 	for (;;) {
-		show_menu();
-		u64 buttons = HidNpadButton_Plus | HidNpadButton_ZL;
-		if (has_disk(android_system))
+		const auto files = find_android_files();
+		show_menu(files);
+		u64 buttons = HidNpadButton_Plus | HidNpadButton_ZL | HidNpadButton_X | HidNpadButton_Y;
+		if (files.missing_bytes != 0)
+			buttons |= HidNpadButton_A;
+		if (files.system)
 			buttons |= HidNpadButton_Up;
 		if (all_cpus() > few_cpus)
 			buttons |= HidNpadButton_Down;
@@ -637,19 +805,24 @@ const Choice *choose()
 		for (const Choice &choice : choices)
 			if ((pressed & choice.button) != 0)
 				return &choice;
-		if ((pressed & HidNpadButton_Up) != 0) {
+		if (pressed == 0 || (pressed & HidNpadButton_Plus) != 0)
+			return nullptr;
+		if ((pressed & HidNpadButton_A) != 0) {
+			if (!download_android())
+				return nullptr;
+		} else if ((pressed & HidNpadButton_Y) != 0) {
+			(void)mkdir(android_directory, 0777);
+			change_disk();
+		} else if ((pressed & HidNpadButton_X) != 0) {
+			(void)mkdir(android_directory, 0777);
+			change_swap();
+		} else if ((pressed & HidNpadButton_Up) != 0) {
 			set_takes_apps(!takes_apps());
-			continue;
-		}
-		if ((pressed & HidNpadButton_Down) != 0) {
+		} else if ((pressed & HidNpadButton_Down) != 0) {
 			guest_cpus = guest_cpus == few_cpus ? all_cpus() : few_cpus;
-			continue;
-		}
-		if ((pressed & HidNpadButton_ZL) != 0) {
+		} else if ((pressed & HidNpadButton_ZL) != 0) {
 			fast_clocks = !fast_clocks;
-			continue;
 		}
-		return nullptr;
 	}
 }
 
@@ -902,7 +1075,7 @@ bool prepare_android(Choice &choice)
 	if (new_disk) {
 		say("Making the disk that Android writes to. This happens once.");
 		const u64 start = armGetSystemTick();
-		if (const std::string failure = make_disk_from(android_recipe, android_data);
+		if (const std::string failure = make_android_disk(android_data, usual_disk * gibibyte);
 		    !failure.empty()) {
 			say("There is no disk: %s.", failure.c_str());
 			return false;
@@ -921,6 +1094,12 @@ bool prepare_android(Choice &choice)
 	}
 	choice.arguments.insert(choice.arguments.end(), std::begin(android_disks),
 		std::end(android_disks));
+	if (const auto bytes = disk_bytes(android_swap); bytes != 0) {
+		choice.arguments.insert(choice.arguments.end(), std::begin(swap_options),
+			std::end(swap_options));
+		say("Android's disk has %" PRIu64 " GiB, and %" PRIu64 " GiB are for swap.",
+			disk_bytes(android_data) / gibibyte, bytes / gibibyte);
+	}
 	/* Android's C library then leaves the top byte of its pointers alone, which it only
 	 * marks to find programs that do the same. The code made ahead of time is quicker
 	 * for addresses without a mark. */

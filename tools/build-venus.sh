@@ -15,11 +15,11 @@ esac
 venus=$root/build/venus
 # The code that the protocol's generator writes over what is there.
 mkdir -p "$venus/protocol" "$venus/$host"
-docker run --rm -v "$venus:/v" -w /v "$image" sh -c '
+contained -v "$venus:/v" -w /v -- sh -c '
 	python3 -B venus-protocol/vn_protocol.py --outdir /v/protocol \
 		--registry /v/vulkan-headers/registry/vk.xml --renderer &&
 	cd virglrenderer/src/venus &&
-	python3 -B vkr_device_object.py -o /v/protocol vkr_device_object.json' < /dev/null
+	python3 -B vkr_device_object.py -o /v/protocol vkr_device_object.json'
 
 compile='
 	set -e
@@ -43,6 +43,6 @@ if [ "$host" = horizon ]; then
 	sh -c "$compile" sh "${gcc}gcc -D__SWITCH__ -D_DEFAULT_SOURCE -mcpu=cortex-a78c+crypto -mtp=soft -fPIE" \
 		"$venus" "$root/runtime/venus/include" "$venus/horizon" "$gcc" < /dev/null
 else
-	docker run --rm -v "$venus:/v" -v "$root/runtime/venus/include:/port:ro" "$image" \
-		sh -c "$compile" sh "gcc -fPIC" /v /port /v/linux "" < /dev/null
+	contained -v "$venus:/v" -v "$root/runtime/venus/include:/port:ro" -- \
+		sh -c "$compile" sh "gcc -fPIC" /v /port /v/linux ""
 fi

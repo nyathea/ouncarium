@@ -20,27 +20,24 @@ It is an experiment. Many apps are slow, some show graphical glitches, and games
 
 ## Install
 
-You need a Switch 2 with kaiHEN
+You need a Switch 2 with kaiHEN, 11 GB free on its SD card, and a network with internet for the console.
 
 1. Copy `ouncarium.nro` from the [releases](https://github.com/nyathea/ouncarium/releases) into `/switch/` on the SD card.
-2. Get Android (1.2 GB) on a computer with Python 3.9 or newer. With the SD card in the computer:
+2. Start Ouncarium from the homebrew menu and press A. It gets Android from GitHub, 1.2 GB. When the
+   connection breaks in between, it goes on by itself.
+3. Press R.
 
-   ```sh
-   python3 get-android.py /Volumes/SWITCH    # your SD card; on Windows for example E:\
-   ```
-
-   Without a path it makes `build/sdcard`, whose folder `switch` goes to the root of the card.
-3. Start Ouncarium from the homebrew menu and press R.
-
-The first start makes the disk that Android writes to, 8 GB in `/switch/ouncarium/android/data.img`. Delete
-that file to begin with a new Android.
+The first start makes the disk that Android writes to, 8 GB unless you choose a larger one with Y before.
 
 ## Use
 
 | In the menu | |
 | --- | --- |
+| A | Gets Android, or the part of it that is missing |
 | R | Starts Android |
 | ZR | Tests the graphics and the video decoder |
+| Y | The size of Android's disk |
+| X | Swap on the SD card |
 | ZL | Higher clocks on or off |
 | Up | Apps from a PC on or off |
 | Down | Six CPUs for Android, or four |
@@ -51,6 +48,13 @@ menu: swipe down from the top of the screen and touch the power sign. Pressing +
 can lose what was changed in the last seconds.
 
 **Higher clocks are on unless you turn them off.** The CPU then runs at 1,702 MHz and The RAM runs at 3,200 MHz.
+
+**Android's disk** is `/switch/ouncarium/android/data.img`. Y makes it larger, up to 256 GB, and what is on it stays. The file
+takes all of its size on the card at once, and it cannot be made smaller again. Delete it to begin with a new Android.
+
+**Swap** is off unless you turn it on with X. Android then moves memory that it has not used for long to the SD card when its RAM
+is full, so more apps stay open. The card is far slower than RAM, so coming back to such an app takes a moment, and all the
+writing wears the card. Android packs memory in its RAM already, and the card comes after that.
 
 **Apps from a PC:** press Up in the menu, which shows the console's address, and start Android. When the log says
 "Android is ready for a PC":
@@ -71,27 +75,31 @@ network, so look through it first. If the program hangs, press + until it ends: 
 
 ## Build
 
-This needs a Mac with Apple silicon, about 20 GB of free space, and:
-
-- Xcode's command line tools: `xcode-select --install`
-- [Homebrew](https://brew.sh) with `brew install cmake ninja make python llvm zstd`
-- the Switch 2 devkit in `/opt/devkitpro`, from [ounce-devkit](https://github.com/ouncebrew/ounce-devkit), and
-  `sudo dkp-pacman -S switch-zlib`
-- Docker, running
+This works on Linux, macOS and Windows with WSL. It needs git, [Docker](https://www.docker.com), running, and about
+30 GB of free space.
 
 ```sh
 git clone https://github.com/nyathea/ouncarium
 cd ouncarium
-./build.sh                # build/sdcard/switch/ouncarium.nro
-python3 get-android.py    # build/sdcard/switch/ouncarium/android
+./build.sh    # build/sdcard/switch/ouncarium.nro
 ```
 
-`build.sh` says what is missing, gets the sources of the other projects at fixed versions, applies the
+`build.sh` makes a container with all tools, gets the sources of the other projects at fixed versions, applies the
 patches and builds everything. The first time takes long; after that only what has changed is built again. The logs are
 in `build/logs`.
 
+A Mac with Apple silicon can build without the container, which is faster. It still needs Docker for Mesa, and:
+
+- Xcode's command line tools: `xcode-select --install`
+- [Homebrew](https://brew.sh) with `brew install cmake ninja make python llvm zstd`
+- the Switch 2 devkit in `/opt/devkitpro`, from [ounce-devkit](https://github.com/ouncebrew/ounce-devkit), and
+  `sudo dkp-pacman -S switch-zlib switch-curl`
+
+`build.sh` does that by itself when all of it is there. `DOCKER=1 ./build.sh` takes the container anyway.
+
 To try something in the kernel or the engine without a console, `tools/build-linux.sh` and
-`tools/boot-android.sh` start the same Android in a container on the Mac, drawn in software.
+`tools/boot-android.sh` start the same Android in a container, drawn in software. That is for a Mac that builds without the
+container. `tools/get-android.py` gets Android there, and also for a console without internet.
 
 | | |
 | --- | --- |
@@ -100,6 +108,7 @@ To try something in the kernel or the engine without a console, `tools/build-lin
 | `host` | what the engine and the kernel need of Horizon (and of Linux, for the container) |
 | `kernel` | Linux's settings, patches and the part of it that talks to `host` |
 | `patches` | changes to Kernarium, Mesa and FFmpeg |
+| `third_party` | the unpacker for .xz files |
 | `tools` | scripts for the build, and some for work on it |
 
 ## Thanks and licences
@@ -109,6 +118,7 @@ Ouncarium is under the GPL 2.0 or later ([LICENSE](LICENSE)), as is Kernarium. I
 - [Kernarium](https://github.com/imxieyi/Kernarium): the engine, the Linux port, and the Android that this runs
 - [OunceVK](https://github.com/ouncebrew/ouncevk) and [Mesa](https://mesa3d.org): the graphics drivers
 - [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer): the receiver of Android's Vulkan calls (MIT)
+- [curl](https://curl.se), [zlib](https://zlib.net) and [XZ Embedded](https://tukaani.org/xz/embedded.html): the download of Android
 - [FFmpeg](https://ffmpeg.org): decoders, under the LGPL 2.1 or later
 - [kaiHEN](https://github.com/ouncebrew/kaihen) and [libounce](https://github.com/ouncebrew/libounce)
 - [KaiVideo](https://github.com/mizuiroame/kaivideo): how the console's decoder wants its input, and the FFmpeg patch (MIT)
