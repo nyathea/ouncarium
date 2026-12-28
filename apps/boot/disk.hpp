@@ -41,14 +41,13 @@ public:
 	bool add(const unsigned char *data, std::size_t bytes);
 	/* All of it was added. */
 	[[nodiscard]] bool is_whole() const { return file_ >= 0 && done_ == bytes_; }
-	/* Its name while it is no more than a .part. */
-	[[nodiscard]] std::string part() const { return path_ + ".part"; }
 	/* Writes the rest and compares the SHA-256 (hexadecimal). */
 	[[nodiscard]] std::string check(std::string_view sha256);
 	/* After that. */
 	[[nodiscard]] std::string give_name();
 
 private:
+	[[nodiscard]] std::string part() const { return path_ + ".part"; }
 	bool write_buffer();
 
 	std::string path_;

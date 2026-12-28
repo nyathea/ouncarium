@@ -6,12 +6,13 @@
 #include "partitions.hpp"
 #include "unpack.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <fcntl.h>
+#include <span>
 #include <sstream>
 #include <sys/stat.h>
-#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -27,6 +28,9 @@ constexpr const char *code_url = "https://github.com/nyathea/ouncarium/releases/
 constexpr std::uint64_t code_download = 135'282'040, code_bytes = 609'050'624;
 constexpr const char *code_sha256 = "97838343ee3bb9c192b829f0f29230d577605265c4452e333d2c05c0152c7c50";
 
+/* Of the system disk: its partition table, and the header of init_boot at 20 KiB. */
+constexpr std::size_t beginning_bytes = 65536;
+
 constexpr const char *directory = "sdmc:/switch/ouncarium/android";
 constexpr const char *system_file = "sdmc:/switch/ouncarium/android/system.img";
 constexpr const char *options_file = "sdmc:/switch/ouncarium/android/options.txt";
@@ -34,28 +38,18 @@ constexpr const char *code_file = "sdmc:/switch/ouncarium/android/aot.bin";
 
 /* The kernel's options that start Android, but for the names of its disks. Its ramdisk is in
  * the system disk's partition init_boot, behind a header that has its size (boot
- * image version 4). */
-std::string kernel_options(const std::string &system, const std::string &command_line)
+ * image version 4). `disk` is the start of the system disk. */
+std::string kernel_options(std::span<const unsigned char> disk, const std::string &command_line)
 {
-	std::vector<unsigned char> table(table_bytes);
-	unsigned char header[44];
-	const int disk = open(system.c_str(), O_RDONLY);
-	if (disk < 0)
+	const std::uint64_t start = find_partition(disk, "init_boot");
+	constexpr std::size_t header_bytes = 44;
+	if (start == 0 || start + header_bytes > disk.size())
 		return {};
-	std::uint64_t start = 0;
-	bool good = read(disk, table.data(), table.size()) == static_cast<ssize_t>(table.size());
-	if (good) {
-		start = find_partition(table, "init_boot");
-		good = start != 0 && lseek(disk, static_cast<off_t>(start), SEEK_SET) >= 0 &&
-			read(disk, header, sizeof(header)) == static_cast<ssize_t>(sizeof(header));
-	}
-	(void)close(disk);
+	const unsigned char *const header = &disk[start];
 	std::uint32_t ramdisk = 0, version = 0;
-	if (!good || std::memcmp(header, "ANDROID!", 8) != 0)
-		return {};
 	std::memcpy(&ramdisk, header + 12, 4);
 	std::memcpy(&version, header + 40, 4);
-	if (version != 4)
+	if (std::memcmp(header, "ANDROID!", 8) != 0 || version != 4)
 		return {};
 	std::string options = "initrd_offset=" + std::to_string(start + 4096) + " initrd_size=" +
 		std::to_string(ramdisk) + " root=/dev/ram0 rootfstype=ramfs";
@@ -65,6 +59,19 @@ std::string kernel_options(const std::string &system, const std::string &command
 		if (word != "audit=1")
 			options += " " + word;
 	return options + "\n";
+}
+
+std::string write_options(const std::string &options)
+{
+	if (options.empty())
+		return "its system disk is not as expected";
+	std::FILE *const file = std::fopen(options_file, "wb");
+	bool written = file != nullptr;
+	if (written) {
+		written = std::fwrite(options.data(), 1, options.size(), file) == options.size();
+		written = std::fclose(file) == 0 && written;
+	}
+	return written ? std::string{} : "options.txt cannot be written (" + std::string{std::strerror(errno)} + ")";
 }
 
 const char *text_of(Fetch::End end)
@@ -111,11 +118,17 @@ std::string AndroidDownload::get_system()
 {
 	NewFile system;
 	std::string command_line, trouble;
+	/* Horizon does not open a file again while it is being written, so what is needed of it is
+	 * kept as it comes. */
+	std::vector<unsigned char> beginning;
 	bool has_command_line = false;
 	TarGz archive{[&](std::string_view name, std::uint64_t bytes) -> Sink {
 		if (name.ends_with("/guest/system.img")) {
 			trouble = system.open(system_file, bytes);
 			return [&](const unsigned char *data, std::size_t length) {
+				if (beginning.size() < beginning_bytes)
+					beginning.insert(beginning.end(), data,
+						data + std::min(length, beginning_bytes - beginning.size()));
 				if (trouble.empty() && !system.add(data, length))
 					trouble = "the SD card does not take it";
 				return trouble.empty();
@@ -145,19 +158,10 @@ std::string AndroidDownload::get_system()
 	if (trouble.empty() && (!has_command_line ||
 			sha256_of(command_line.data(), command_line.size()) != command_line_sha256))
 		trouble = "what came is damaged";
-	if (trouble.empty()) {
-		const std::string options = kernel_options(system.part(), command_line);
-		std::FILE *const file = options.empty() ? nullptr : std::fopen(options_file, "wb");
-		if (file == nullptr)
-			trouble = "Android's options cannot be written";
-		else {
-			const bool written = std::fwrite(options.data(), 1, options.size(), file) == options.size();
-			if (std::fclose(file) != 0 || !written)
-				trouble = "Android's options cannot be written";
-		}
-	}
 	if (trouble.empty())
 		trouble = system.give_name();
+	if (trouble.empty())
+		trouble = write_options(kernel_options(beginning, command_line));
 	return trouble.empty() ? trouble : "Android did not come: " + trouble + ".";
 }
 
