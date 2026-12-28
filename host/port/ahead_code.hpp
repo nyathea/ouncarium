@@ -25,6 +25,9 @@ inline std::atomic<bool> ahead_code_loaded{false};
 [[nodiscard]] std::string load_ahead_code(const char *path,
 	const std::atomic<bool> &stop);
 
+/* The same for the code of an app, beside Android's. */
+[[nodiscard]] std::string add_app_code(const char *path);
+
 /* Fills memory that the program can write, then makes it one that it can run and
  * read. `fill` says whether it did. Returns an address of null, and why, when it
  * cannot be done (host/HOST/ahead_memory.cpp). */

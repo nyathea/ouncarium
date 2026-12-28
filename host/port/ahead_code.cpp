@@ -16,19 +16,22 @@ const std::uint8_t *uml_aot_blob_end;
 
 namespace ouncarium {
 
-std::string load_ahead_code(const char *path, const std::atomic<bool> &stop)
+namespace {
+
+[[nodiscard]] AheadMemory read_code(const char *path, std::size_t &bytes,
+	const std::atomic<bool> &stop)
 {
 	const int file = open(path, O_RDONLY);
 	if (file < 0)
-		return "there is no " + std::string{path};
+		return {nullptr, "there is no " + std::string{path}};
 	struct stat status {};
 	constexpr off_t most = off_t{1} << 30;
 	if (fstat(file, &status) != 0 || status.st_size <= 0 ||
 	    status.st_size > most || status.st_size % 4096 != 0) {
 		close(file);
-		return std::string{path} + " does not have the size of such a file";
+		return {nullptr, std::string{path} + " does not have the size of such a file"};
 	}
-	const auto bytes = static_cast<std::size_t>(status.st_size);
+	bytes = static_cast<std::size_t>(status.st_size);
 	auto memory = make_ahead_memory(bytes, [&](std::span<std::byte> into) {
 		/* A piece at a time, for other threads' reads to get their turn. */
 		constexpr std::size_t piece = std::size_t{4} << 20;
@@ -42,6 +45,15 @@ std::string load_ahead_code(const char *path, const std::atomic<bool> &stop)
 		return into.empty();
 	});
 	close(file);
+	return memory;
+}
+
+} // namespace
+
+std::string load_ahead_code(const char *path, const std::atomic<bool> &stop)
+{
+	std::size_t bytes = 0;
+	const auto memory = read_code(path, bytes, stop);
 	if (memory.code == nullptr)
 		return memory.failure;
 	uml_aot_blob = reinterpret_cast<const std::uint8_t *>(memory.code);
@@ -55,6 +67,20 @@ std::string load_ahead_code(const char *path, const std::atomic<bool> &stop)
 	if (!uml::cpu::arm64::aot::embedded_release())
 		return std::string{path} + " is not a file of ahead-of-time code";
 	ahead_code_loaded.store(true, std::memory_order_release);
+	return {};
+}
+
+std::string add_app_code(const char *path)
+{
+	static const std::atomic<bool> stop{false};
+	std::size_t bytes = 0;
+	const auto memory = read_code(path, bytes, stop);
+	if (memory.code == nullptr)
+		return memory.failure;
+	namespace aot = uml::cpu::arm64::aot;
+	if (aot::add_blob(reinterpret_cast<const std::uint8_t *>(memory.code), bytes) ==
+	    aot::no_blob)
+		return std::string{path} + " does not go with Android's code";
 	return {};
 }
 

@@ -1,0 +1,98 @@
+um: tell the host that an app's code cannot change
+
+The host uses code that was made ahead of time only for pages that cannot change while they
+are mapped. That was so for files of the read-only system. An app's libraries are on ext4: they
+cannot change either while no one has the file open for writing, and whoever opens it so
+takes the mappings away first.
+
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index eb43d8e..0425cbe 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -105,8 +105,10 @@ static unsigned int darwin_vma_protection(const struct vm_area_struct *vma)
+ 
+ /*
+  * Whether the page @pteval names cannot change while any mapping of it
+- * exists: an up-to-date page-cache page of a file on EROFS.  The file system
+- * is read-only, and a write through a private mapping copies the page first,
++ * exists: an up-to-date page-cache page of a file on EROFS, or of one on ext4
++ * that no one has open for writing.  EROFS is read-only, an open for writing
++ * takes the mappings of an ext4 file away first (host_code_may_change()), and
++ * a write through a private mapping copies the page first,
+  * which leaves that mapping on an anonymous page.  The host shares what it
+  * verified about the bytes of such a page between address spaces and about
+  * no other.  The default is false: kernel mappings, absent or special PTEs,
+@@ -137,8 +139,16 @@ static bool darwin_pte_immutable(struct vm_area_struct *vma,
+ 	if (mapping == NULL)
+ 		return false;
+ 	inode = mapping->host;
+-	return inode != NULL && inode->i_sb->s_magic == EROFS_SUPER_MAGIC_V1 &&
+-	       !IS_DAX(inode);
++	if (inode == NULL || IS_DAX(inode))
++		return false;
++	if (inode->i_sb->s_magic == EROFS_SUPER_MAGIC_V1)
++		return true;
++	if (inode->i_sb->s_magic != EXT4_SUPER_MAGIC || !S_ISREG(inode->i_mode))
++		return false;
++	/* Either this sees the writer, or the writer sees the flag and unmaps. */
++	if (!test_and_set_bit(AS_HOST_CODE, &mapping->flags))
++		smp_mb();
++	return !inode_is_open_for_write(inode);
+ }
+ 
+ /*
+diff --git a/fs/open.c b/fs/open.c
+index 3d5ff8f..dda874e 100644
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -70,6 +70,20 @@ int do_truncate(struct mnt_idmap *idmap, struct dentry *dentry,
+ 	return ret;
+ }
+ 
++/*
++ * UML's host keeps code that it made from this file's code while no one can write to
++ * the file (arch/um/kernel/tlb.c). The caller has write access already, so whoever
++ * maps the file's code from now on is not told so again.
++ */
++static void host_code_may_change(struct inode *inode)
++{
++	if (IS_ENABLED(CONFIG_UML) && inode->i_mapping &&
++	    test_bit(AS_HOST_CODE, &inode->i_mapping->flags)) {
++		clear_bit(AS_HOST_CODE, &inode->i_mapping->flags);
++		unmap_mapping_range(inode->i_mapping, 0, 0, 0);
++	}
++}
++
+ int vfs_truncate(const struct path *path, loff_t length)
+ {
+ 	struct mnt_idmap *idmap;
+@@ -113,6 +127,7 @@ int vfs_truncate(const struct path *path, loff_t length)
+ 	if (error)
+ 		goto put_write_and_out;
+ 
++	host_code_may_change(inode);
+ 	error = security_path_truncate(path);
+ 	if (!error)
+ 		error = do_truncate(idmap, path->dentry, length, 0, NULL);
+@@ -986,6 +1001,9 @@ static int do_dentry_open(struct file *f,
+ 	if ((f->f_flags & O_DIRECT) && !(f->f_mode & FMODE_CAN_ODIRECT))
+ 		return -EINVAL;
+ 
++	if (f->f_mode & FMODE_WRITE)
++		host_code_may_change(inode);
++
+ 	/*
+ 	 * XXX: Huge page cache doesn't support writing yet. Drop all page
+ 	 * cache for this file before processing writes.
+diff --git a/include/linux/pagemap.h b/include/linux/pagemap.h
+index e16576e..6300264 100644
+--- a/include/linux/pagemap.h
++++ b/include/linux/pagemap.h
+@@ -213,6 +213,7 @@ enum mapping_flags {
+ 	AS_WRITEBACK_MAY_DEADLOCK_ON_RECLAIM = 9,
+ 	AS_KERNEL_FILE = 10,	/* mapping for a fake kernel file that shouldn't
+ 				   account usage to user cgroups */
++	AS_HOST_CODE = 11,	/* UML's host was told that its code cannot change */
+ 	/* Bits 16-25 are used for FOLIO_ORDER */
+ 	AS_FOLIO_ORDER_BITS = 5,
+ 	AS_FOLIO_ORDER_MIN = 16,

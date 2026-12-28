@@ -199,6 +199,7 @@ int main(int argc, char **argv)
 	const char *driver{};
 	PictureFile *picture{};
 	const char *ahead{};
+	std::vector<const char *> app_code;
 	std::chrono::seconds ahead_after{2};
 	bool network = false;
 	const char *script{};
@@ -217,6 +218,8 @@ int main(int argc, char **argv)
 			ram = std::strtoull(argv[++index], nullptr, 10) << 20;
 		else if (option == "--ahead" && index + 1 < argc)
 			ahead = argv[++index];
+		else if (option == "--app-code" && index + 1 < argc)
+			app_code.push_back(argv[++index]);
 		else if (option == "--ahead-after" && index + 1 < argc)
 			ahead_after = std::chrono::seconds{
 				std::strtoul(argv[++index], nullptr, 10)};
@@ -308,16 +311,35 @@ int main(int argc, char **argv)
 	std::signal(SIGTERM, [](int) { ouncarium::press_power_button(); });
 
 	if (ahead != nullptr)
-		std::thread{[ahead, ahead_after] {
+		std::thread{[ahead, ahead_after, app_code] {
 			std::this_thread::sleep_for(ahead_after);
 			static const std::atomic<bool> stop{false};
 			const auto failure = ouncarium::load_ahead_code(ahead, stop);
 			std::fprintf(stderr, "boot: %s\n", failure.empty() ?
 				"code made ahead of time is ready" : ("FAILED: " + failure).c_str());
+			for (const char *const file : app_code) {
+				const auto wrong = ouncarium::add_app_code(file);
+				std::fprintf(stderr, "boot: %s: %s\n", file,
+					wrong.empty() ? "is there" : wrong.c_str());
+			}
 			std::this_thread::sleep_for(std::chrono::seconds{5});
 			if (failure.empty())
 				std::fprintf(stderr, "boot: %s\n", ouncarium::engine_use().ahead != 0 ?
 					"code made ahead of time runs" : "FAILED: it does not run");
+		}}.detach();
+	if (std::getenv("OUNCARIUM_USE") != nullptr)
+		std::thread{[] {
+			for (ouncarium::EngineUse before{};;) {
+				std::this_thread::sleep_for(std::chrono::seconds{2});
+				const auto use = ouncarium::engine_use();
+				std::fprintf(stderr, "use: %.1f M interpreted, %.1f M translated, "
+					"%.1f M ahead, %.2f s\n",
+					static_cast<double>(use.interpreted - before.interpreted) / 1e6,
+					static_cast<double>(use.translated - before.translated) / 1e6,
+					static_cast<double>(use.ahead - before.ahead) / 1e6,
+					use.seconds - before.seconds);
+				before = use;
+			}
 		}}.detach();
 	const int status = ouncarium::run_kernel(image.entry(block_address),
 		{memory, memory, ram, descriptor}, options, failure);

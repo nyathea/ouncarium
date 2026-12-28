@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.25)
 project(ouncarium LANGUAGES C CXX ASM)
 
 # The day of the build: 20261228.0 for a release, 20261228-test1 before it.
-set(OUNCARIUM_VERSION 20261228-test7)
+set(OUNCARIUM_VERSION 20261228-test8)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -408,6 +408,7 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
 
     add_library(boot OBJECT
         apps/boot/android.cpp
+        apps/boot/app_code.cpp
         apps/boot/battery.cpp
         apps/boot/clocks.cpp
         apps/boot/disk.cpp

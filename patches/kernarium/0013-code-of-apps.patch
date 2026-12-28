@@ -1,0 +1,392 @@
+Code made ahead of time for apps, beside Android's own: more such files can be added while
+the guest runs (add_blob()), and the newest is looked in first. The converter does exclusive
+loads and stores in place, on the value, as the JIT does since 0011; before, each one left
+for the engine.
+
+diff --git a/darwin/cpu/arm64/aot/aot_entry_loop.hpp b/darwin/cpu/arm64/aot/aot_entry_loop.hpp
+index fbf63c492..96396f826 100644
+--- a/darwin/cpu/arm64/aot/aot_entry_loop.hpp
++++ b/darwin/cpu/arm64/aot/aot_entry_loop.hpp
+@@ -176,10 +176,11 @@ public:
+ 		bool advanced = false;
+ 		const auto first = cpu.pc;
+ 		for (;;) {
+-			/* An open exclusive monitor (the JIT records it in
+-			 * exclusive_size, the gadget engine in exclusive_key) is the
+-			 * engine's to complete, and so is the rest of a sequence the
+-			 * JIT's reservation bound has just cut (`cleared`): it is
++			/* An open exclusive monitor of the JIT's old kind (in
++			 * exclusive_size) is the engine's to complete; one with its value
++			 * and exclusive_key is anyone's, as every store compares the value
++			 * (ouncarium). The engine's as well is the rest of a sequence that
++			 * the JIT's reservation bound has just cut (`cleared`): it is
+ 			 * charged as the engine charges it, which the sequence's
+ 			 * store-exclusive needs to come before the slice ends
+ 			 * (jit_reservation_life.hpp). The rewritten code ignores the top
+@@ -187,8 +188,7 @@ public:
+ 			 * SP 16-byte aligned, which the engine checks for every
+ 			 * SP-based access; a guest that has neither is the engine's
+ 			 * alone. */
+-			if (cpu.exclusive_size != 0U || cpu.exclusive_key != 0U ||
+-			    cpu.jit_reservation.cleared) {
++			if (cpu.exclusive_size != 0U || cpu.jit_reservation.cleared) {
+ 				note_refusal(Refusal::exclusive_monitor);
+ #if UML_AOT_DIAGNOSTICS
+ 				give_up = diag::EngineReason::exclusive_monitor;
+diff --git a/darwin/cpu/arm64/aot/aot_runtime.cpp b/darwin/cpu/arm64/aot/aot_runtime.cpp
+index bdfe95aff..a917800fc 100644
+--- a/darwin/cpu/arm64/aot/aot_runtime.cpp
++++ b/darwin/cpu/arm64/aot/aot_runtime.cpp
+@@ -212,18 +212,44 @@ struct Directory final {
+ 	 * must hold. */
+ 	std::size_t max_pages{};
+ 
+-	[[nodiscard]] Library library(std::uint32_t index) const noexcept
+-	{
+-		const auto base = records + record_size * index;
+-		return {read<std::uint64_t>(base + record_table_base),
+-			read<std::uint64_t>(base + record_table_end),
+-			read<std::uint32_t>(base + record_table_offset),
+-			read<std::uint32_t>(base + record_table_words),
+-			read<std::uint32_t>(base + record_pages),
+-			read<std::uint32_t>(base + record_unit_offset),
+-			read<std::uint32_t>(base + record_page_hashes)};
+-	}
++	[[nodiscard]] Library library(std::uint32_t index) const noexcept;
++};
++
++/* ouncarium: further blobs, each with the code of one of the user's apps
++ * (add_blob()). A library's number names it for good: the blob's place here times
++ * 256, plus the library in it, plus the first. Offsets count from the first blob, as
++ * all do, and may be negative: the sum is what matters. */
++struct Added final {
++	std::size_t offset{};
++	std::uint32_t libraries{};
++	std::size_t records{};
++	std::size_t hash{};
++	std::uint32_t slots{};
++	std::atomic<bool> present{};
+ };
++constexpr std::uint32_t first_added_library = 0x10000;
++constexpr std::size_t most_added = 1024;
++Added g_added[most_added];
++std::atomic<std::uint32_t> g_added_count{};
++std::atomic<std::uint64_t> g_added_changes{1};
++
++Library Directory::library(std::uint32_t index) const noexcept
++{
++	std::size_t from = 0, base = records + record_size * index;
++	if (index >= first_added_library) {
++		const auto &added = g_added[(index - first_added_library) / 256];
++		from = added.offset;
++		base = from + added.records +
++			record_size * ((index - first_added_library) % 256);
++	}
++	return {read<std::uint64_t>(base + record_table_base),
++		read<std::uint64_t>(base + record_table_end),
++		from + read<std::uint32_t>(base + record_table_offset),
++		read<std::uint32_t>(base + record_table_words),
++		read<std::uint32_t>(base + record_pages),
++		from + read<std::uint32_t>(base + record_unit_offset),
++		from + read<std::uint32_t>(base + record_page_hashes)};
++}
+ 
+ } // namespace
+ 
+@@ -2591,20 +2617,36 @@ std::int32_t Binder::resolve(::uml::memory::StaticGuestMemory &memory,
+ 		return not_ready;
+ 	UML_AOT_COUNT(pages_hashed, 1);
+ 	const auto digest = page_digest(page.data());
+-	std::uint32_t slot = static_cast<std::uint32_t>(digest) & (dir.slots - 1);
+ 	std::uint32_t library_index = 0;
+ 	std::uint32_t page_index = 0;
+-	for (;;) {
+-		const auto at = dir.hash + 16 * static_cast<std::size_t>(slot);
+-		const auto stored = read<std::uint64_t>(at);
+-		if (stored == 0)
+-			return none;
+-		if (stored == digest) {
+-			library_index = read<std::uint32_t>(at + 8);
+-			page_index = read<std::uint32_t>(at + 12);
+-			break;
++	const auto look_in = [&](std::size_t hash, std::uint32_t slots) noexcept {
++		std::uint32_t slot = static_cast<std::uint32_t>(digest) & (slots - 1);
++		for (;;) {
++			const auto at = hash + 16 * static_cast<std::size_t>(slot);
++			const auto stored = read<std::uint64_t>(at);
++			if (stored == 0)
++				return false;
++			if (stored == digest) {
++				library_index = read<std::uint32_t>(at + 8);
++				page_index = read<std::uint32_t>(at + 12);
++				return true;
++			}
++			slot = (slot + 1) & (slots - 1);
++		}
++	};
++	if (!look_in(dir.hash, dir.slots)) {
++		/* The newest first: it may be a better one of the same library. */
++		auto at = g_added_count.load(std::memory_order_acquire);
++		for (;;) {
++			if (at-- == 0)
++				return none;
++			const auto &added = g_added[at];
++			if (added.present.load(std::memory_order_acquire) &&
++			    look_in(added.offset + added.hash, added.slots)) {
++				library_index += first_added_library + 256 * at;
++				break;
++			}
+ 		}
+-		slot = (slot + 1) & (dir.slots - 1);
+ 	}
+ 	const auto library = dir.library(library_index);
+ 	const std::uint64_t bias =
+@@ -2625,6 +2667,9 @@ Hit Binder::find(::uml::memory::StaticGuestMemory &memory, void *context,
+ 		return {};
+ 	const ouncarium::Now now{ouncarium::Doing::finding};
+ 	++ticks_;
++	if (const auto changes = g_added_changes.load(std::memory_order_acquire);
++	    changes != added_changes_) [[unlikely]]
++		notice_added(changes);
+ 	UML_AOT_COUNT(page_lookups, 1);
+ #if UML_AOT_DIAGNOSTICS
+ 	if (code_changes != last_changes_) {
+@@ -2743,6 +2788,28 @@ Hit Binder::find(::uml::memory::StaticGuestMemory &memory, void *context,
+ 	return found;
+ }
+ 
++/* A blob came or went. What is known of pages without a library may be wrong now,
++ * and what is in a blob that goes is not entered any more. */
++void Binder::notice_added(std::uint64_t changes) noexcept
++{
++	for (std::size_t at = 0; at < used_; ++at) {
++		auto &instance = instances_[at];
++		if (instance.used && instance.library >= first_added_library &&
++		    !g_added[(instance.library - first_added_library) / 256].present.load(
++			    std::memory_order_acquire))
++			instance.poisoned = true;
++	}
++	for (std::size_t at = 0; at < page_slots_; ++at)
++		if (pages_[at].page != 0 && (pages_[at].instance < 0 ||
++		    instances_[static_cast<std::size_t>(pages_[at].instance)].poisoned))
++			pages_[at] = PageSlot{};
++	++epoch_;
++	cross_.count = 0;
++	forget_branches(branches_);
++	cross_generation_ = 0;
++	added_changes_ = changes;
++}
++
+ Hit Binder::entry(std::uint32_t instance_index,
+ 	std::uint64_t pc) const noexcept
+ {
+@@ -3161,6 +3228,39 @@ void restart_catching() noexcept
+ 
+ } // namespace
+ 
++std::uint32_t add_blob(const std::uint8_t *blob, std::size_t size) noexcept
++{
++	static std::mutex lock;
++	const std::lock_guard guard{lock};
++	const auto place = g_added_count.load(std::memory_order_relaxed);
++	if (!directory().valid || !g_lean || place == most_added ||
++	    size < header_bytes ||
++	    std::memcmp(blob, lean_blob_magic, sizeof(lean_blob_magic)) != 0 ||
++	    read_from<std::uint32_t>(blob, header_version) !=
++		    read<std::uint32_t>(header_version) ||
++	    !blob_layout_is_sound(blob, size) ||
++	    read_from<std::uint32_t>(blob, header_library_count) > 256)
++		return no_blob;
++	auto &added = g_added[place];
++	added.offset = static_cast<std::size_t>(
++		reinterpret_cast<std::uintptr_t>(blob) -
++		reinterpret_cast<std::uintptr_t>(uml_aot_blob));
++	added.libraries = read_from<std::uint32_t>(blob, header_library_count);
++	added.records = read_from<std::uint32_t>(blob, header_records);
++	added.hash = read_from<std::uint32_t>(blob, header_hash);
++	added.slots = read_from<std::uint32_t>(blob, header_slots);
++	added.present.store(true, std::memory_order_release);
++	g_added_count.store(place + 1, std::memory_order_release);
++	g_added_changes.fetch_add(1, std::memory_order_release);
++	return place;
++}
++
++void retire_blob(std::uint32_t place) noexcept
++{
++	g_added[place].present.store(false, std::memory_order_release);
++	g_added_changes.fetch_add(1, std::memory_order_seq_cst);
++}
++
+ std::optional<EnterResult> enter(CpuState &cpu, ::uml::memory::Tlb &tlb,
+ 	const Hit &hit, std::uint64_t budget, const CrossTable &table) noexcept
+ {
+diff --git a/darwin/cpu/arm64/aot/aot_runtime.hpp b/darwin/cpu/arm64/aot/aot_runtime.hpp
+index b7dd4827d..8a9ce99d2 100644
+--- a/darwin/cpu/arm64/aot/aot_runtime.hpp
++++ b/darwin/cpu/arm64/aot/aot_runtime.hpp
+@@ -288,7 +288,7 @@ inline constexpr std::size_t branch_entries = 1024;
+ struct CrossTable final {
+ 	/* The instances of one address space the table holds; one more is left
+ 	 * to the engine. The hint names an entry in a byte. */
+-	static constexpr std::size_t capacity = 128;
++	static constexpr std::size_t capacity = 240;
+ 	static_assert(capacity < 255);
+ 	/* A lookup's guess is kept per 2^hint_shift bytes of address, folded to
+ 	 * 2^hint_bits slots. */
+@@ -575,6 +575,9 @@ private:
+ 	[[maybe_unused]] std::uint64_t last_changes_{};
+ 	/* Moves whenever the set of usable instances changes. */
+ 	std::uint64_t epoch_{1};
++	/* ouncarium: the blobs of add_blob() that this has taken note of. */
++	void notice_added(std::uint64_t changes) noexcept;
++	std::uint64_t added_changes_{1};
+ 	/* The instances of one address space (at most a library each, a few more
+ 	 * where a library is mapped twice): one the table has no room for is
+ 	 * left to the engine, never written past it. */
+@@ -585,6 +588,14 @@ private:
+ 	std::uint64_t cross_changes_{};
+ };
+ 
++/* ouncarium: adds a blob of the same kind as the first, while the guest runs, for code
++ * that is not in the first. Answers its number, or no_blob if it does not fit. The memory
++ * must stay until every CPU has left the engine once after retire_blob(). */
++inline constexpr std::uint32_t no_blob = ~std::uint32_t{};
++[[nodiscard]] std::uint32_t add_blob(const std::uint8_t *blob,
++	std::size_t size) noexcept;
++void retire_blob(std::uint32_t number) noexcept;
++
+ /* Run rewritten code from `hit` until it leaves. `budget` bounds the
+  * instructions it may retire before it returns. The guest registers, vectors
+  * and flags are committed in `cpu` on every return.
+diff --git a/tools/aot/rewrite.py b/tools/aot/rewrite.py
+index 9054f6a09..38bde1cd6 100644
+--- a/tools/aot/rewrite.py
++++ b/tools/aot/rewrite.py
+@@ -161,6 +161,22 @@ def read_layout(header: pathlib.Path) -> dict[str, int]:
+     return values
+ 
+ 
++CLREX_MASK, CLREX_BASE = 0xfffff0ff, 0xd503305f
++
++
++def exclusive_kind(word: int) -> str | None:
++    """"load" or "store" for an exclusive of one register that rewritten code does
++    itself; None for a pair, SP as the base and what the architecture leaves open."""
++    rs, rn, rt = (word >> 16) & 31, (word >> 5) & 31, word & 31
++    if rn == 31:
++        return None
++    if (word & 0x3fff7c00) == 0x085f7c00:
++        return "load"
++    if (word & 0x3fe07c00) == 0x08007c00:
++        return None if rs != 31 and rs in (rn, rt) else "store"
++    return None
++
++
+ LAYOUT_HEADER = (pathlib.Path(__file__).resolve().parents[2] / "darwin" /
+                  "cpu" / "arm64" / "layout" / "assembly_offsets.h")
+ 
+@@ -750,6 +766,8 @@ class Library:
+         self.elf = elf
+         self.decoder = decoder
+         self.layout = layout
++        self.exclusive_key = layout["UML_GADGET_CPU_EXCLUSIVE_KEY"]
++        self.exclusive_value = layout["UML_GADGET_CPU_EXCLUSIVE_VALUE"]
+         self.stats = Stats()
+         segment = elf.executable_segment()
+         self.segment = segment
+@@ -1124,6 +1142,14 @@ class Library:
+             return ("other",), {rd} - {31} if word & 0x00200000 else set()
+         if cls == "barriers" and encoding.mnemonic == "DMB":
+             return ("other",), set()
++        if (word & CLREX_MASK) == CLREX_BASE:
++            return ("other",), set()
++        if cls == "ldstexclr" and feature == "baseline":
++            kind = exclusive_kind(word)
++            if kind is None:
++                return None
++            return ("probe",), {rd if kind == "load" else
++                                (word >> 16) & 31} - {31}
+         if cls == "ldstord" and feature == "baseline":
+             load = (word & ORDERED_MASK) == LDAR_BASE
+             if rn == 31 or not (load or (word & ORDERED_MASK) == STLR_BASE):
+@@ -1796,6 +1822,10 @@ class Library:
+             self.stats.inlined += 1
+             self.stats.kinds["dmb"] += 1
+             return True
++        if (word & CLREX_MASK) == CLREX_BASE:
++            return self._clear_exclusive()
++        if cls == "ldstexclr" and feature == "baseline":
++            return self._exclusive(offset, word)
+         if cls == "ldstord" and feature == "baseline":
+             return self._ordered(offset, word)
+         if cls in ("memop", "comswap") and feature == "FEAT_LSE":
+@@ -2510,6 +2540,69 @@ class Library:
+         self.stats.kinds["cas" if cas else "atomic"] += 1
+         return True
+ 
++    # ouncarium: a load-exclusive notes the host address and the value in CpuState,
++    # as both engines do, and the store-exclusive is one compare-and-swap of that
++    # value. So a pair may be cut anywhere, by a miss, an exit or another engine.
++    def _exclusive(self, offset: int, word: int) -> bool:
++        kind = exclusive_kind(word)
++        if kind is None:
++            return self._step(offset, "exclusive-other")
++        load = kind == "load"
++        n = 1 << (word >> 30)
++        rs, rn, rt = (word >> 16) & 31, (word >> 5) & 31, word & 31
++        asm = self.asm
++        self._atomic_probe(offset, self._resolve(rn, True), rn, n,
++                           write=not load)
++        rt_g = self._resolve(rt, False)
++        if load:
++            host_rt = T1 if rt_g in VIRTUAL or rt_g == "zr" else rt
++            asm.word((word & ~0x3ff) | (T2 << 5) | host_rt)
++            if rt_g in VIRTUAL:
++                self._store_guest(T1, rt_g)
++            asm.word(A.ldr_x(T0, 31, SLOT_CPU))
++            asm.word(A.str_x(T2, T0, self.exclusive_key))
++            asm.word(A.str_x(host_rt, T0, self.exclusive_value))
++        else:
++            rs_g = self._resolve(rs, False)
++            failed = self.lab("XC" if self.cold else "XF", offset)
++            asm.word(A.ldr_x(T0, 31, SLOT_CPU))
++            asm.word(A.ldr_x(T1, T0, self.exclusive_key))
++            asm.word(A.str_x(31, T0, self.exclusive_key))
++            asm.word(A.eor_reg(T1, T1, T2))
++            # The interpreter's mark is no part of the address.
++            asm.word(A.ubfx(T1, T1, 0, 63))
++            asm.cbz(T1, failed, sf=1, nz=True)
++            asm.word(A.ldr_x(T1, T0, self.exclusive_value))
++            host_rt = 31 if rt_g == "zr" else rt
++            if rt_g in VIRTUAL:
++                self._load_guest(T0, rt_g)
++                host_rt = T0
++            # CASL or CAS: Rs = T1, the value expected and then the one found.
++            asm.word(CAS_BASE | (word & 0xc0008000) | (T1 << 16) | 0x7c00 |
++                     (T2 << 5) | host_rt)
++            asm.word(A.ldr_x(T0, 31, SLOT_CPU))
++            asm.word(A.ldr_x(T0, T0, self.exclusive_value))
++            asm.word(A.eor_reg(T1, T1, T0))
++            asm.label(failed)
++            # 64 zeros: bit 6 of their count is set for a store that was made.
++            asm.word(0xdac01000 | (T1 << 5) | T1)
++            asm.word(A.lsr_imm(T1, T1, 6))
++            if rs_g != "zr":
++                host_rs = T1 if rs_g in VIRTUAL else rs
++                asm.word(0xd2400000 | (T1 << 5) | host_rs)
++                if rs_g in VIRTUAL:
++                    self._store_guest(T1, rs_g)
++        self.stats.inlined += 1
++        self.stats.kinds["exclusive"] += 1
++        return True
++
++    def _clear_exclusive(self) -> bool:
++        self.asm.word(A.ldr_x(T0, 31, SLOT_CPU))
++        self.asm.word(A.str_x(31, T0, self.exclusive_key))
++        self.stats.inlined += 1
++        self.stats.kinds["exclusive"] += 1
++        return True
++
+     def _mops_epilogue(self, offset: int, kind: str, d: int, n: int, s: int
+                        ) -> bool:
+         """The stage that moves the data, which the virtual CPU does whole

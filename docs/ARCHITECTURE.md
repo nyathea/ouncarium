@@ -67,8 +67,10 @@ compilers use least, checks once for several accesses, and counts the time slice
 and backward branches. The result is 2.5 instructions for one of Android's, 3.1 before.
 
 - `host/port/ahead_code.cpp` reads the file before the kernel starts, and kaiHEN maps it like the kernel.
-- It cannot run for the wrong code: the kernel says which pages can never change (files on EROFS), and the
-  engine compares each with its SHA-256 before it enters.
+- It cannot run for the wrong code: the kernel says which pages cannot change (files on EROFS, and files on ext4 that no one
+  has open for writing), and the engine compares each with its SHA-256 before it enters.
+- An app's code can lie beside it, in `android/apps/PACKAGE/*.bin`. `apps/boot/app_code.cpp` loads it when the app first runs,
+  and it stays until the program ends. For now such files are made on a PC, with Kernarium's `tools/aot/rewrite.py`.
 - SHA-512 and I8MM instructions, which the A78C lacks, go to the engine.
 - System UI and the home screen are too large to convert as a whole. `tools/android-functions` names the functions
   that run, and `tools/record-code` says how that list is made.
@@ -201,6 +203,7 @@ them.
 | --- | --- |
 | Android's RAM | what is free but 1,500 MiB, at most 8 GiB (`choose_ram()`), some 6.4 GiB |
 | `aot.bin` | 581 MiB |
+| An app's own files of this kind | their size, once the app has run |
 | Translated code, twice | 2 x 96 MiB |
 | Engine's own heap | grows by 8 MiB |
 | Linux's `vmalloc` area, in Android's RAM | 96 MiB |
