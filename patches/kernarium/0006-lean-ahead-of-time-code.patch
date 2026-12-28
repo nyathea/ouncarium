@@ -1,0 +1,1980 @@
+diff --git a/darwin/cpu/arm64/aot/aot_cross_access.cpp b/darwin/cpu/arm64/aot/aot_cross_access.cpp
+index 6ae11d8..0a730bc 100644
+--- a/darwin/cpu/arm64/aot/aot_cross_access.cpp
++++ b/darwin/cpu/arm64/aot/aot_cross_access.cpp
+@@ -134,14 +134,31 @@ struct Form final {
+ /* The guest registers as the thunk's frames hold them (aot_frame.h). */
+ class GuestRegisters final {
+ public:
+-	explicit GuestRegisters(std::uint64_t *extra) noexcept
+-		: extra_{extra}, refill_{extra + UML_AOT_CROSS_EXTRA / 8},
+-		  main_{refill_ + UML_AOT_REFILL_FRAME / 8}
++	explicit GuestRegisters(std::uint64_t *extra, bool lean) noexcept
++		: extra_{extra}, refill_{extra + (lean ? UML_AOT_LEAN_CROSS_EXTRA :
++			  UML_AOT_CROSS_EXTRA) / 8},
++		  main_{refill_ + UML_AOT_REFILL_FRAME / 8}, lean_{lean}
+ 	{}
+ 
+ 	/* x0-x30: the storage of the register's value. */
+ 	[[nodiscard]] std::uint64_t &x(unsigned r) noexcept
+ 	{
++		if (lean_) {
++			/* tools/aot/rewrite.py: VSLOT. */
++			static constexpr std::array<std::uint16_t, 31> slots = [] {
++				std::array<std::uint16_t, 31> at{};
++				at[5] = 0xe0, at[6] = 0xe8, at[7] = 0xf0, at[14] = 0xf8;
++				at[15] = 0x100, at[18] = 0x108, at[26] = 0x110;
++				at[27] = 0x118, at[28] = 0x120;
++				return at;
++			}();
++			if (slots[r] != 0U)
++				return main_[slots[r] / 8U];
++			if (r >= 19U && r <= 25U)
++				return extra_[r - 19U];
++			if (r == 29U)
++				return extra_[7];
++		}
+ 		if (r <= 17U)
+ 			return refill_[r];
+ 		if (r == 30U)
+@@ -157,7 +174,7 @@ public:
+ 
+ 	[[nodiscard]] std::uint64_t &sp() noexcept
+ 	{
+-		return main_[UML_AOT_SLOT_SP / 8];
++		return lean_ ? refill_[UML_AOT_LEAN_SP] : main_[UML_AOT_SLOT_SP / 8];
+ 	}
+ 
+ 	[[nodiscard]] std::byte *q(unsigned r) noexcept
+@@ -170,13 +187,14 @@ private:
+ 	std::uint64_t *extra_;
+ 	std::uint64_t *refill_;
+ 	std::uint64_t *main_;
++	bool lean_;
+ };
+ 
+ } // namespace
+ 
+ bool perform_crossing_access(::uml::memory::Tlb &tlb, std::uint64_t first,
+ 	std::uint64_t bytes, bool write, std::uint64_t pc,
+-	std::uint64_t *extra) noexcept
++	std::uint64_t *extra, bool lean) noexcept
+ {
+ 	using ::uml::memory::Access;
+ 	const std::uint64_t offset = first & (page_bytes - 1);
+@@ -210,7 +228,7 @@ bool perform_crossing_access(::uml::memory::Tlb &tlb, std::uint64_t first,
+ 	if (tail_host == nullptr)
+ 		return false;
+ 	const std::uint64_t head = page_bytes - offset;
+-	GuestRegisters regs{extra};
++	GuestRegisters regs{extra, lean};
+ 	std::array<std::byte, 32> buffer{};
+ 	if (write) {
+ 		/* Gather the registers, then store the two pages. */
+diff --git a/darwin/cpu/arm64/aot/aot_cross_access.hpp b/darwin/cpu/arm64/aot/aot_cross_access.hpp
+index 949c786..68bcefe 100644
+--- a/darwin/cpu/arm64/aot/aot_cross_access.hpp
++++ b/darwin/cpu/arm64/aot/aot_cross_access.hpp
+@@ -26,6 +26,6 @@ namespace uml::cpu::arm64::aot {
+  * writeback that leaves SP misaligned, or an access that does not cross. */
+ [[nodiscard]] bool perform_crossing_access(::uml::memory::Tlb &tlb,
+ 	std::uint64_t first, std::uint64_t bytes, bool write, std::uint64_t pc,
+-	std::uint64_t *extra) noexcept;
++	std::uint64_t *extra, bool lean = false) noexcept;
+ 
+ } // namespace uml::cpu::arm64::aot
+diff --git a/darwin/cpu/arm64/aot/aot_entry_loop.hpp b/darwin/cpu/arm64/aot/aot_entry_loop.hpp
+index bff7a58..97af979 100644
+--- a/darwin/cpu/arm64/aot/aot_entry_loop.hpp
++++ b/darwin/cpu/arm64/aot/aot_entry_loop.hpp
+@@ -113,6 +113,9 @@ static_assert(sizeof(EntryState) <= entry_state_allowance);
+  * whose entries keep retiring fewer is left to the engine, except for one
+  * entry in short_again, which tells whether it has become worth entering. */
+ inline constexpr std::uint64_t short_entry = 96;
++/* ouncarium: the same for a lean blob, whose entries report less for the same
++ * work: they do not pay for up to 32 instructions in advance. */
++inline constexpr std::uint64_t lean_short_entry = 40;
+ /* A series ends after this many entries, whatever they retired. An entry
+  * that lands in a unit's interior and leaves before its first charge point
+  * retires nothing yet moves the PC, so the budget alone would not bound a
+@@ -278,7 +281,7 @@ public:
+ 				shorty.streak = 0;
+ 				shorty.skipped = 0;
+ 			}
+-			if (result.retired < short_entry &&
++			if (result.retired < (lean_blob() ? lean_short_entry : short_entry) &&
+ 			    result.reason != Reason::step &&
+ 			    result.reason != Reason::svc) {
+ 				if (shorty.streak < 255U)
+diff --git a/darwin/cpu/arm64/aot/aot_frame.h b/darwin/cpu/arm64/aot/aot_frame.h
+index 4675c45..6a417fa 100644
+--- a/darwin/cpu/arm64/aot/aot_frame.h
++++ b/darwin/cpu/arm64/aot/aot_frame.h
+@@ -21,3 +21,8 @@
+ #define UML_AOT_SLOT_X24 0xc8
+ /* x19, x20, x21, x22, x23 and x29, in that order. */
+ #define UML_AOT_CROSS_EXTRA 48
++/* ouncarium: the frames of a lean blob (OUNAOT30, tools/aot/rewrite.py). The
++ * guest registers without a host register are others, SP lives in x5, and the
++ * block of a page-crossing access holds x19-x25 and x29. */
++#define UML_AOT_LEAN_CROSS_EXTRA 64
++#define UML_AOT_LEAN_SP 5
+diff --git a/darwin/cpu/arm64/aot/aot_runtime.cpp b/darwin/cpu/arm64/aot/aot_runtime.cpp
+index 958f575..70677f3 100644
+--- a/darwin/cpu/arm64/aot/aot_runtime.cpp
++++ b/darwin/cpu/arm64/aot/aot_runtime.cpp
+@@ -104,6 +104,10 @@ constexpr char blob_magic[8] = {'U', 'M', 'L', 'A', 'O', 'T', '2', '0'};
+ #else
+ constexpr char blob_magic[8] = {'O', 'U', 'N', 'A', 'O', 'T', '2', '0'};
+ #endif
++/* The lean plan: other registers without a home, the stack's host address in a
++ * register, a cache of branches (tools/aot/rewrite.py in our tree). */
++constexpr char lean_blob_magic[8] = {'O', 'U', 'N', 'A', 'O', 'T', '3', '0'};
++constinit bool g_lean = false;
+ constexpr char legacy_blob_magic[8] = {'U', 'M', 'L', 'A', 'O', 'T', '1', '9'};
+ /* The magic changes when an old runtime cannot safely use the new blob.
+  * For the current magic the runtime accepts its version or newer
+@@ -303,7 +307,9 @@ bool host_runs_blob(const std::uint8_t *blob, std::size_t size,
+ 	const bool current = version >= minimum_blob_version &&
+ 		std::memcmp(blob, blob_magic, sizeof(blob_magic)) == 0 &&
+ 		(!UML_AOT_CATCHES_ILLEGAL || host.has(ArmFeature::sha512));
+-	return (legacy || current) && blob_layout_is_sound(blob, size);
++	g_lean = version >= minimum_blob_version &&
++		std::memcmp(blob, lean_blob_magic, sizeof(lean_blob_magic)) == 0;
++	return (legacy || current || g_lean) && blob_layout_is_sound(blob, size);
+ }
+ 
+ bool is_native_i8mm_word(std::uint32_t word) noexcept
+@@ -1409,7 +1415,7 @@ std::uint64_t cross_access(void *tlb_pointer, std::uint64_t address,
+ 	const auto bytes = code >> 8;
+ 	const bool done = bytes > 1 &&
+ 		perform_crossing_access(*static_cast<::uml::memory::Tlb *>(tlb_pointer),
+-			address - (bytes - 1), bytes, (code & 0xff) == 1, pc, extra);
++			address - (bytes - 1), bytes, (code & 0xff) == 1, pc, extra, g_lean);
+ 	if (done)
+ 		UML_AOT_COUNT(cross_done, 1);
+ 	else
+@@ -1489,6 +1495,13 @@ void note_refill(const void *tlb_pointer, std::uint64_t address,
+ }
+ #endif
+ 
++/* No address is in its own slot. */
++void forget_branches(std::array<BranchEntry, branch_entries> &branches) noexcept
++{
++	branches.fill(BranchEntry{});
++	branches[0].address = 4;
++}
++
+ /* What a lookup does with the entry that holds the address (null: none): the
+  * native code of the verified instance, or none and a miss. */
+ Target answer_lookup(const CrossTable *table, const CrossTable::Entry *found,
+@@ -1507,7 +1520,12 @@ Target answer_lookup(const CrossTable *table, const CrossTable::Entry *found,
+ 				native_entry(library, (offset - library.table_base) / 4);
+ 			if (native != 0) {
+ 				UML_AOT_COUNT(cross_hits, 1);
+-				return {uml_aot_blob + library.unit_offset + native, &entry};
++				const void *const code =
++					uml_aot_blob + library.unit_offset + native;
++				if (table->branches != nullptr)
++					table->branches[branch_slot(address)] =
++						{address, code, entry.bias, entry.pages};
++				return {code, &entry};
+ 			}
+ 		}
+ 	}
+@@ -1619,6 +1637,11 @@ bool enabled() noexcept
+ 	return state != 0;
+ }
+ 
++bool lean_blob() noexcept
++{
++	return g_lean;
++}
++
+ std::optional<::uml::cpu::AotRelease> embedded_release() noexcept
+ {
+ 	if (!directory().valid)
+@@ -2084,6 +2107,8 @@ Binder::Binder(Limits limits) noexcept
+ 	cross_.refill = &refill;
+ #endif
+ 	cross_.lookup = &lookup;
++	cross_.branches = branches_.data();
++	forget_branches(branches_);
+ 	cross_.mops = &mops;
+ 	cross_.cross = &cross_access;
+ 	/* The ring must hold the page states of the largest library, or an
+@@ -2762,6 +2787,9 @@ const CrossTable &Binder::cross(unsigned long generation,
+ 			instance.pages, instance.library, 0};
+ 	}
+ 	cross_.seal();
++	/* Whatever makes a branch stale (a library that goes or is refused, a page
++	 * to be checked again) changes one of the three compared above. */
++	forget_branches(branches_);
+ 	cross_generation_ = generation;
+ 	cross_epoch_ = epoch_;
+ 	cross_changes_ = code_changes;
+@@ -3179,6 +3207,12 @@ std::optional<EnterResult> enter(CpuState &cpu, ::uml::memory::Tlb &tlb,
+ 	const auto began = timed ?
+ 		clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0;
+ #endif
++	/* The stack's page, which the entry looks for in the table: without its
++	 * translation the code would check every access to the stack. */
++	if (g_lean && tlb.entries[(cpu.sp >> DARWIN_UML_GUEST_PAGE_SHIFT) &
++		    (::uml::memory::tlb_entry_count - 1)].write_page !=
++		    cpu.sp >> DARWIN_UML_GUEST_PAGE_SHIFT)
++		(void)tlb.translate(cpu.sp, ::uml::memory::Access::write);
+ 	std::atomic_signal_fence(std::memory_order_acq_rel);
+ 	auto result = function(&cpu, &tlb, hit.bias, hit.native, budget,
+ 		&table, hit.pages);
+diff --git a/darwin/cpu/arm64/aot/aot_runtime.hpp b/darwin/cpu/arm64/aot/aot_runtime.hpp
+index 74903dd..3ebd3d1 100644
+--- a/darwin/cpu/arm64/aot/aot_runtime.hpp
++++ b/darwin/cpu/arm64/aot/aot_runtime.hpp
+@@ -34,6 +34,8 @@ namespace uml::cpu::arm64::aot {
+ /* The release the framework's blob was made from, as its header names it
+  * (the ID points into the blob); empty when the blob is not valid. */
+ [[nodiscard]] std::optional<::uml::cpu::AotRelease> embedded_release() noexcept;
++/* ouncarium: whether the blob is of the lean plan (OUNAOT30). */
++[[nodiscard]] bool lean_blob() noexcept;
+ 
+ /* Whether `blob` (`size` bytes) has the layout the runtime reads: the library
+  * records, the units and the page-digest hash in order and inside the blob,
+@@ -157,7 +159,7 @@ struct BinderTables final {
+ /* What one executor's entry loop holds besides its binder's tables: the
+  * binder object and the table of short entries (aot_entry_loop.hpp holds the
+  * loop's state to it). */
+-inline constexpr std::size_t entry_state_allowance = 80U * 1024U;
++inline constexpr std::size_t entry_state_allowance = 112U * 1024U;
+ /* What one more executor that enters rewritten code holds (its binder's
+  * tables for the capacity and ring this build was made with, and its entry
+  * loop's state), and what the process holds once (the verdict table the
+@@ -255,6 +257,22 @@ struct Target final {
+ 	const CrossEntry *entry;
+ };
+ 
++/* ouncarium: where a branch to a guest address goes on: its native code, and
++ * what the frame keeps of the library it is in. The generated code looks a
++ * target up here first and adds what it finds the long way. */
++struct BranchEntry final {
++	std::uint64_t address;
++	const void *native;
++	std::uint64_t bias;
++	const std::uint8_t *pages;
++};
++/* tools/aot/rewrite.py: BRANCH_BITS. */
++inline constexpr std::size_t branch_entries = 1024;
++[[nodiscard]] constexpr std::size_t branch_slot(std::uint64_t address) noexcept
++{
++	return static_cast<std::size_t>(address >> 2) % branch_entries;
++}
++
+ /* What rewritten code asks the host for, and the libraries it may branch to
+  * without leaving: the instances of the entered address space. The first
+  * four members are called by the generated refill, lookup, MOPS and
+@@ -312,6 +330,8 @@ struct CrossTable final {
+ 	std::uint64_t (*cross)(void *tlb, std::uint64_t address,
+ 		std::uint64_t code, std::uint64_t pc,
+ 		std::uint64_t *extra) noexcept;
++	/* The branches seen since the table was made; emptied with it. */
++	BranchEntry *branches{};
+ 	std::uint64_t count{};
+ 	std::array<Entry, capacity> entries{};
+ 
+@@ -349,7 +369,7 @@ static_assert(std::is_standard_layout_v<CrossTable>);
+  * answers with, by these offsets (tools/aot/rewrite.py). */
+ static_assert(offsetof(CrossTable, refill) == 0 &&
+ 	offsetof(CrossTable, lookup) == 8 && offsetof(CrossTable, mops) == 16 &&
+-	offsetof(CrossTable, cross) == 24);
++	offsetof(CrossTable, cross) == 24 && offsetof(CrossTable, branches) == 32);
+ 
+ /* What the table's `lookup` answers when it scans every entry, the answer it
+  * must give whatever the hint holds (a diagnostics build only, for tests). */
+@@ -559,6 +579,7 @@ private:
+ 	 * where a library is mapped twice): one the table has no room for is
+ 	 * left to the engine, never written past it. */
+ 	CrossTable cross_{};
++	std::array<BranchEntry, branch_entries> branches_{};
+ 	unsigned long cross_generation_{};
+ 	std::uint64_t cross_epoch_{};
+ 	std::uint64_t cross_changes_{};
+diff --git a/tools/aot/rewrite.py b/tools/aot/rewrite.py
+index bc905c1..f7253e1 100644
+--- a/tools/aot/rewrite.py
++++ b/tools/aot/rewrite.py
+@@ -39,29 +39,31 @@ import licences  # noqa: E402
+ 
+ # ---- the register plan (docs/architecture.md, section "AOT code") -------
+ 
+-BUD, TLB, T0, T1, T2 = 24, 25, 26, 27, 28
++# ouncarium: the lean plan. The guest registers that compiled code uses least
++# give their host registers away; they live in frame slots. BUD is the budget,
++# TLB the table of translations, GSP the guest's SP, HSP the host address of the
++# byte at SP, or HSP_NONE while there is no such address (see "stack window"),
++# and HB the host address of a base register that a group of accesses shares.
++# T0, T1 and T2 are registers a C++ callee keeps; the others the thunks save
++# with the rest of x0-x17.
++GSP, TLB, BUD, HSP, HB, T0, T1, T2 = 5, 6, 7, 14, 15, 26, 27, 28
+ SCRATCH = (T0, T1, T2)
+-
+-FRAME = 0x110
+-SLOT_CPU, SLOT_BIAS, SLOT_BUD0, SLOT_SP = 0xA0, 0xA8, 0xB0, 0xB8
+-SLOT_XTAB = 0xF0
++# The registers that serve groups, each one group at a time.
++HBS = (HB,)
++# An address is a multiple of 16 when it is one: SP is aligned here.
++HSP_NONE = 0xfff
++
++FRAME = 0x130
++SLOT_CPU, SLOT_BIAS, SLOT_PSTATE, SLOT_BUD0 = 0xA0, 0xA8, 0xB0, 0xB8
++SLOT_XTAB = 0xC0
++# Where a lookup keeps its target and a probe thunk its return address.
++SLOT_LR = 0xC8
++# The cache of branch targets (CrossTable::branches in aot_runtime.hpp).
++SLOT_BRANCHES = 0xD0
+ # Instructions started in this entry (a diagnostics build counts them).
+-SLOT_COUNT = 0xF8
+-# The state bytes of the library instance the code is running in: byte p is
+-# 1 once text page p matched its stored hash (the binder writes them
+-# between entries; the code only reads them).
+-SLOT_PSTATE = 0x100
+-# The frame's link slot, the last 8 bytes of the 0x110-byte frame: the guest
+-# keeps no link register in it at an indirect branch, so the lookup of the
+-# branch's target waits there.
+-SLOT_LR = 0x108
+-# A counting layout (UML_AOT_COUNT_RETIRED) keeps one more slot, the count as
+-# it was when the instruction in progress began, so that an instruction that
+-# starts again (the refill thunk filled the TLB entry) or leaves for the
+-# engine (which counts it) gives back what it counted: each instruction is
+-# counted once, where it completes. The frame is 16 bytes larger there.
+-SLOT_SAVED = 0x110
+-FRAME_COUNTING = 0x120
++SLOT_COUNT = 0xD8
++SLOT_SAVED = 0x130
++FRAME_COUNTING = 0x140
+ 
+ 
+ def frame_bytes(count_retired: bool) -> int:
+@@ -74,22 +76,34 @@ REFILL_FRAME = 0x2a0
+ # The members of the host table that ENTER's last argument names (CrossTable
+ # in aot_runtime.hpp) the generated thunks call through.
+ XTAB_REFILL, XTAB_LOOKUP, XTAB_MOPS, XTAB_CROSS = 0, 8, 16, 24
++XTAB_BRANCHES = 32
++# The cache of branch targets: 2^BRANCH_BITS entries of the guest address, its
++# native code, the load bias of its library and that library's page states.
++BRANCH_BITS = 10
+ # The block the page-crossing thunk pushes below the refill frame for the
+ # host routine that performs the access: the guest's x19-x23 and x29, which
+ # live in host registers a callee keeps (darwin/cpu/arm64/aot/aot_frame.h).
+-CROSS_EXTRA = 48
++# ouncarium: x19-x25 and x29.
++CROSS_EXTRA = 64
+ COND_EQ, COND_LO, COND_MI = 0, 3, 4
+ # cmp x0, #2
+ CMP_X0_2 = 0xf100081f
+ # The kinds the host's MOPS epilogue routine takes.
+ MOPS_KIND = {"cpyf": 0, "cpy": 1, "set": 2}
+-VSLOT = {18: 0xC0, 24: 0xC8, 25: 0xD0, 26: 0xD8, 27: 0xE0, 28: 0xE8}
+-VIRTUAL = frozenset(VSLOT) | {"sp"}
++VSLOT = {5: 0xE0, 6: 0xE8, 7: 0xF0, 14: 0xF8, 15: 0x100, 18: 0x108,
++         26: 0x110, 27: 0x118, 28: 0x120}
++VIRTUAL = frozenset(VSLOT)
+ 
+ # The most instructions that run between two charges of the budget: every
+ # forward run of code from a charge point, and from any instruction an
+ # indirect branch can land on, is at most this long.
+ RUN_LIMIT = 32
++# ouncarium: a charge pays for at most this much, however long the run is, and
++# an indirect branch pays this. The budget only decides how soon a vCPU looks
++# for an interrupt, so it need not count exactly; it must only be charged in
++# every cycle.
++CHARGE_LIMIT = 256
++INDIRECT_CHARGE = 12
+ 
+ EXIT_BUDGET, EXIT_BRANCH, EXIT_STEP, EXIT_SVC = 0, 1, 2, 3
+ ABSOLUTE = 0x100
+@@ -97,7 +111,7 @@ ABSOLUTE = 0x100
+ PAGE = 4096
+ # The magic names the entry table layout and the required host features.
+ # Older runtimes must reject a blob containing native FEAT_SHA512.
+-ENTRY_MAGIC = b"UMLAOT20"
++ENTRY_MAGIC = b"OUNAOT30"
+ # The source words of a group, and the bytes of its record: one byte for each
+ # word, then the anchor.
+ GROUP_WORDS = 16
+@@ -122,7 +136,7 @@ LIB_RECORD_SIZE = 256
+ 
+ 
+ def slot_of(guest) -> int:
+-    return SLOT_SP if guest == "sp" else VSLOT[guest]
++    return VSLOT[guest]
+ 
+ 
+ def sext(value: int, bits: int) -> int:
+@@ -434,8 +448,6 @@ MEM_FEATURES = {"baseline", "FEAT_FP"}
+ # Advanced SIMD load/store structures: multiple structures and single
+ # structures, without an offset and with a post-index.
+ SIMD_STRUCT_CLASSES = {"asisdlse", "asisdlsep", "asisdlso", "asisdlsop"}
+-# The sizes of an access that the refill thunks name.
+-REFILL_TOTALS = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64)
+ # A function branches to an exit stub that an earlier function emitted when
+ # the stub is no further back than this many words: a conditional branch
+ # reaches 1 MiB, and a quarter of that stays for the code that relaxation
+@@ -474,7 +486,7 @@ CENSUS = ("other", "insn", "spill", "branch", "pcrel", "step", "hint",
+           "atomic", "mops.site", "mem.ea", "mem.probe", "mem.access",
+           "mem.wb", "charge", "gate", "stub.mm", "stub.st", "stub.xu",
+           "stub.ma", "stub.xb", "exits", "mops.thunk", "table", "src",
+-          "stub.refill", "count")
++          "stub.refill", "count", "cold", "sp.check", "stub.probe")
+ CENSUS_CODE = {name: code for code, name in enumerate(CENSUS)}
+ CENSUS_OUTER = {"branch_imm": "branch", "condbranch": "branch",
+                 "compbranch": "branch", "testbranch": "branch",
+@@ -483,22 +495,25 @@ CENSUS_OUTER = {"branch_imm": "branch", "condbranch": "branch",
+                 "comswap": "atomic", "hint": "hint"}
+ 
+ 
+-# The most bytes one run of accesses off the same base covers (the refill
+-# routines name an access's size in the byte above its kind).
+-RUN_SPAN_LIMIT = 255
++# ouncarium: what an instruction of the main code takes for granted, because an
++# instruction before it has checked it ("lead" is the check, made at this
++# instruction): that the bytes from `lo` to `hi` around SP lie in the page HSP
++# points into ("sp"), or that HB is the host address of the base register
++# ("base", with `write` for a page that may be written).
++@dataclasses.dataclass
++class Fact:
++    kind: str
++    lead: bool = False
++    lo: int = 0
++    hi: int = 0
++    write: bool = False
++    host: int = 0
+ 
+ 
+-@dataclasses.dataclass
+-class Run:
+-    """Consecutive loads (or stores) with an immediate offset off one base
+-    register, no member writing the base: one probe of the bytes from the
+-    lowest offset to the end of the highest can serve all of them."""
+-    leader: int
+-    members: list
+-    base: int
+-    load: bool
+-    lo: int
+-    span: int
++# The most bytes one check covers, and the most instructions between two users
++# of it (each of them exists a second time, see Library._plan_function).
++FACT_SPAN = 2048
++FACT_GAP = 12
+ 
+ 
+ @dataclasses.dataclass
+@@ -756,8 +771,9 @@ class Library:
+             for offset in range(0, len(data), 4):
+                 self.words[function.start + offset] = struct.unpack_from(
+                     "<I", data, offset)[0]
+-        self.i8mm_ranges = i8mm_symbol_ranges(elf) if (
+-            name in I8MM_DISPATCHED or i8mm_dispatched) else []
++        # ouncarium: the console has no FEAT_I8MM and no FEAT_SHA512, and a
++        # handler of an illegal instruction cannot run there: both step.
++        self.i8mm_ranges = []
+         self.text_coverage = self._cover_unsized_text()
+         self.i8mm_native: list[int] = []
+         self.i8mm_stepped: list[int] = []
+@@ -769,17 +785,12 @@ class Library:
+         self._site_key = ""
+         # Per function, cleared as each is emitted: the cold stubs it needs.
+         self.fn_start = 0
+-        self.fn_mm: list[tuple[int, str, int, bool]] = []
+         self.fn_xu: set[int] = set()
+         self.fn_xb: set[int] = set()
+         # The exit-by-branch stubs already emitted, by target: (label, the
+         # word the stub starts at). A later function branches to one within
+         # reach instead of emitting its own.
+         self.xb_emitted: dict[int, tuple[str, int]] = {}
+-        # The refill routines the cold miss stubs enter: (kind, bytes,
+-        # chunk of the entry table, whether the probe left the address of
+-        # the first byte rather than the last).
+-        self.refill_used: set[tuple[str, int, int, bool]] = set()
+         self.fn_pg: set[int] = set()
+         self.fn_ma: list[int] = []
+         self.fn_st: list[int] = []
+@@ -789,12 +800,19 @@ class Library:
+         # The guest offset of the instruction being emitted.
+         self.cur = 0
+         self.charge = self._plan_charges()
+-        # The runs of accesses off one base (see Run), planned only for the
+-        # diagnostics layout that counts them.
+-        self.runs: dict[int, Run] = {}
+-        self.run_follower: dict[int, int] = {}
+-        if count_runs:
+-            self._plan_runs()
++        if count_retired or count_runs or count_tags:
++            raise ValueError("the lean plan has no layout that counts")
++        # See _plan_function. `twins` are the instructions that exist twice,
++        # `inner` those of them that only their second code can be entered at.
++        self.facts: dict[int, Fact] = {}
++        self.twins: set[int] = set()
++        self.inner: set[int] = set()
++        self.regions: dict[int, list[tuple[int, int]]] = {}
++        self.cold = False
++        self.probes: set[tuple[str, int, bool]] = set()
++        self.slot_word = -1
++        for function in self.functions:
++            self._plan_function(function)
+         # One census code per emitted word (see CENSUS).
+         self.census = bytearray()
+ 
+@@ -1021,125 +1039,405 @@ class Library:
+                 if successor in self.covered and successor not in points:
+                     longest = max(longest, run[successor])
+             run[offset] = 1 + longest
+-            if offset not in points and run[offset] > RUN_LIMIT:
+-                points.add(offset)
+-        return {offset: run[offset] for offset in points
++        return {offset: min(run[offset], CHARGE_LIMIT) for offset in points
+                 if offset in self.covered}
+ 
+-    def _run_member(self, word: int):
+-        """What a plain load or store with an immediate offset and no
+-        writeback contributes to a run: (load, base field, offset, bytes,
+-        element bytes of a pair or 0, whether it writes its base register),
+-        or None when the access is not one a run can hold (a form _memory
+-        steps is none either)."""
+-        if (word & 0x3a000000) not in (0x38000000, 0x28000000):
+-            return None
++    # ouncarium: what one check does for several instructions ---------------
++    #
++    # Most accesses of compiled code go to the stack or to a few fields of one
++    # object. A stretch of code that is only entered at its start (what falls
++    # through conditional branches belongs to it) checks the page once, and the
++    # accesses after it need nothing but their own instruction. What they rely on
++    # does not hold where such a stretch is entered in its middle, or when the
++    # check fails (another page, a crossing, no translation). So every instruction
++    # from the check to its last user exists twice: the second code, after the
++    # function, takes nothing for granted and probes each access by itself through
++    # a routine of the unit (emit_probes). The guest's state is the same at an
++    # instruction in both, so a check that fails just goes on there. At the end of
++    # the stretch the second code comes back to the first.
++
++    def _effects(self, offset: int):
++        """What the plan has to know of an instruction, or None for one that
++        ends a stretch: ("sp", delta) for SP plus a constant, ("mem", base,
++        first byte, bytes, load, change of the base) for a plain access with a
++        constant offset, ("probe",) for another access, ("branch",) or
++        ("other",), and the registers it writes ("sp" among them)."""
++        word = self.words[offset]
++        if (word & HINT_MASK) == HINT_BASE:
++            if word == XPACLRI:
++                return ("other",), {30}
++            return None if ((word >> 5) & 0x7f) in HINT_EFFECTS else \
++                (("other",), set())
+         encoding = self.decoder.decode(word)
+-        if encoding is None or encoding.feature not in MEM_FEATURES:
+-            return None
+-        cls = encoding.decode_class
+-        if cls not in ("ldst_pos", "ldst_unscaled", "ldstpair_off"):
+-            return None
+-        if (cls in RESERVED_CORNER_CLASSES and reserved_corner(cls, word)) \
+-                or reserved_form(cls, word):
++        if encoding is None or self._instruction_rejection(
++                offset, word, encoding) is not None:
+             return None
+-        vector = (word >> 26) & 1
+-        if cls == "ldstpair_off":
+-            opc = word >> 30
+-            if opc == 3:
+-                return None
+-            load = bool((word >> 22) & 1)
+-            rt2, base, rt = (word >> 10) & 31, (word >> 5) & 31, word & 31
+-            n = {0: 4, 1: 8, 2: 16}[opc] if vector else \
+-                {0: 4, 1: 4, 2: 8}[opc]
+-            if load and rt == rt2:
+-                return None
+-            if not vector and rt == rt2 and rt in VIRTUAL:
++        cls, feature = encoding.decode_class, encoding.feature
++        rd, rn = word & 31, (word >> 5) & 31
++        if cls in ("condbranch", "compbranch", "testbranch"):
++            return ("branch",), set()
++        if cls == "pcreladdr":
++            return ("other",), {rd} - {31}
++        if cls in MEM_CLASSES and feature in MEM_FEATURES:
++            vector = (word >> 26) & 1
++            if cls == "loadlit":
++                return ("probe",), set() if vector or word >> 30 == 3 else \
++                    {rd} - {31}
++            pair = cls in PAIR_CLASSES
++            if pair:
++                opc = word >> 30
++                load = bool((word >> 22) & 1)
++                n = 4 << opc if vector else 8 if opc == 2 else 4
++                imm, total = sext((word >> 15) & 0x7f, 7) * n, 2 * n
++            else:
++                size, opc = word >> 30, (word >> 22) & 3
++                if not vector and size == 3 and opc == 2:
++                    return ("other",), set()
++                total = 16 if vector and size == 0 and opc >= 2 else 1 << size
++                load = bool(opc & 1) if vector else opc != 0
++                imm = ((word >> 10) & 0xfff) * total if cls == "ldst_pos" \
++                    else sext((word >> 12) & 0x1ff, 9)
++            writes = set()
++            if load and not vector:
++                writes = {rd, (word >> 10) & 31} if pair else {rd}
++                writes.discard(31)
++            if cls == "ldst_regoff":
++                return ("probe",), writes
++            change = 0
++            if cls.endswith(("pre", "post")):
++                change = imm
++                writes.add("sp" if rn == 31 else rn)
++                if cls.endswith("post"):
++                    imm = 0
++            return ("mem", "sp" if rn == 31 else rn, imm, total, load,
++                    change), writes
++        if cls in SIMD_STRUCT_CLASSES and feature == "FEAT_AdvSIMD":
++            return None if rn == 31 else (("probe",), {rn})
++        if cls == "systemmove" and (word & TPIDR_MASK) in (
++                TPIDR_EL0, TPIDR_EL0 ^ 0x00200000):
++            return ("other",), {rd} - {31} if word & 0x00200000 else set()
++        if cls == "barriers" and encoding.mnemonic == "DMB":
++            return ("other",), set()
++        if cls == "ldstord" and feature == "baseline":
++            load = (word & ORDERED_MASK) == LDAR_BASE
++            if rn == 31 or not (load or (word & ORDERED_MASK) == STLR_BASE):
+                 return None
+-            offset = sext((word >> 15) & 0x7f, 7) * n
+-            writes = (not vector and load and base != 31 and
+-                      base in (rt, rt2))
+-            return load, base, offset, 2 * n, n, writes
+-        size = word >> 30
+-        mem_opc = (word >> 22) & 3
+-        base, rt = (word >> 5) & 31, word & 31
+-        if not vector and size == 3 and mem_opc == 2:
++            return ("probe",), {rd} - {31} if load else set()
++        if cls in ("memop", "comswap") and feature == "FEAT_LSE":
++            return ("probe",), {rd, (word >> 16) & 31} - {31}
++        fields = self._copy_fields(word, encoding)
++        if fields is None:
+             return None
+-        n = 16 if (vector and size == 0 and mem_opc >= 2) else 1 << size
+-        load = bool(mem_opc & 1) if vector else mem_opc != 0
+-        if cls == "ldst_pos":
+-            offset = ((word >> 10) & 0xfff) * n
+-        else:
+-            offset = sext((word >> 12) & 0x1ff, 9)
+-        writes = not vector and load and base != 31 and base == rt
+-        return load, base, offset, n, 0, writes
+-
+-    def _plan_runs(self) -> None:
+-        """Find the runs of accesses off one base a single probe can serve
+-        (see Run). A run lies in one function and one text page, its members
+-        follow each other, and no member after the first is a target of a
+-        direct branch or a charge point: nothing enters a run but at its
+-        first instruction. The offsets from the lowest must be reachable by
+-        the access forms the followers take (a pair's by its scaled
+-        offset)."""
+-        words = self.words
+-        for function in self.functions:
+-            current: list = []
+-
+-            def flush() -> None:
+-                if len(current) >= 2:
+-                    self._close_run(current)
+-                current.clear()
+-
+-            for offset in range(function.start, function.end, 4):
+-                member = self._run_member(words[offset])
+-                if member is not None and member[5]:
+-                    # A load of its own base register ends the run before
+-                    # it, and the next run starts after it.
+-                    flush()
+-                    continue
+-                if member is None:
+-                    flush()
+-                    continue
+-                interior = offset in self.branch_targets or \
+-                    offset in self.charge or offset % PAGE == 0
+-                if current:
+-                    first = current[0][1]
+-                    if interior or member[0] != first[0] or \
+-                            member[1] != first[1] or \
+-                            not self._run_fits(current + [(offset, member)]):
+-                        flush()
+-                current.append((offset, member))
+-            flush()
++        written = {self._resolve(rd, sp) for lsb, sp in fields if lsb == 0}
++        written.discard("zr")
++        if cls == "addsub_imm" and "sp" in written and rn == 31:
++            amount = ((word >> 10) & 0xfff) << (12 if (word >> 22) & 1 else 0)
++            return ("sp", -amount if (word >> 30) & 1 else amount), written
++        return ("other",), written
+ 
+-    @staticmethod
+-    def _run_fits(members: list) -> bool:
+-        lo = min(m[2] for _, m in members)
+-        end = max(m[2] + m[3] for _, m in members)
+-        if end - lo > RUN_SPAN_LIMIT:
+-            return False
+-        for _, (_, _, offset, _, element, _) in members:
+-            if element and ((offset - lo) % element or
+-                            (offset - lo) // element > 63):
+-                return False
++    def _plan_function(self, function) -> None:
++        stretch: list = []
++        found: list[tuple[int, int]] = []
++        block = 0
++        for offset in range(function.start, function.end, 4):
++            if offset in self.branch_targets or offset in self.charge or \
++                    offset % PAGE == 0:
++                self._plan_stretch(stretch, found)
++                stretch, block = [], 0
++            effects = self._effects(offset)
++            if effects is None:
++                self._plan_stretch(stretch, found)
++                stretch, block = [], 0
++                continue
++            stretch.append((offset, block, *effects))
++            if effects[0][0] == "branch":
++                block += 1
++        self._plan_stretch(stretch, found)
++        if found:
++            self.regions[function.start] = found
++
++    def _plan_stretch(self, stretch: list, found: list) -> None:
++        spans: list[tuple[int, int]] = []
++        self._plan_stack(stretch, spans)
++        self._plan_bases(stretch, spans)
++        # An access that no check covers makes its own.
++        spans.extend((at, at) for at, (offset, _, what, _) in
++                     enumerate(stretch) if what[0] in ("mem", "probe") and
++                     offset not in self.facts)
++        spans.sort()
++        regions: list[list[int]] = []
++        for first, last in spans:
++            if regions and first <= regions[-1][1]:
++                regions[-1][1] = max(regions[-1][1], last)
++            else:
++                regions.append([first, last])
++        for first, last in regions:
++            offsets = range(stretch[first][0], stretch[last][0] + 4, 4)
++            self.twins.update(offsets)
++            self.inner.update(offsets[1:])
++            found.append((offsets[0], offsets[-1]))
++
++    def _plan_stack(self, stretch: list, spans: list) -> None:
++        lead = last = -1
++        lo = hi = moved = 0
++
++        def close() -> None:
++            nonlocal lead
++            if lead >= 0:
++                fact = self.facts[stretch[lead][0]]
++                fact.lead, fact.lo, fact.hi = True, lo, hi
++                spans.append((lead, last))
++            lead = -1
++
++        for at, (offset, _, what, writes) in enumerate(stretch):
++            if what[0] == "sp":
++                first, end, change = what[1], what[1] + 1, what[1]
++            elif what[0] == "mem" and what[1] == "sp":
++                first, end, change = what[2], what[2] + what[3], what[5]
++                first, end = min(first, change), max(end, change + 1)
++            else:
++                if "sp" in writes:
++                    close()
++                continue
++            if change % 16 or end - first > FACT_SPAN or \
++                    abs(first) > FACT_SPAN or end > FACT_SPAN:
++                if change:
++                    close()
++                continue
++            if lead >= 0 and (at - last > FACT_GAP or
++                              max(hi, moved + end) - min(lo, moved + first) >
++                              FACT_SPAN):
++                close()
++            if lead < 0:
++                lead, lo, hi, moved = at, first, end, 0
++            lo, hi = min(lo, moved + first), max(hi, moved + end)
++            moved += change
++            last = at
++            self.facts[offset] = Fact("sp")
++        close()
++
++    def _plan_bases(self, stretch: list, spans: list) -> None:
++        groups: list[list] = []
++        open_: dict[int, list] = {}
++
++        def close(base: int) -> None:
++            members = open_.pop(base, None)
++            if members is None:
++                return
++            # A store after a branch may never run, and its page may be one
++            # that only is read.
++            write = any(not m[4] and m[1] == members[0][1] for m in members)
++            if not write:
++                members = [m for m in members if m[4]]
++            if len(members) > 1:
++                groups.append([write, members])
++
++        for at, (offset, block, what, writes) in enumerate(stretch):
++            if what[0] == "mem" and what[1] != "sp" and not what[5]:
++                base = what[1]
++                member = (at, block, what[2], what[2] + what[3], what[4],
++                          offset, base)
++                members = open_.get(base)
++                if members is not None and (
++                        at - members[-1][0] > FACT_GAP or
++                        max(member[3], *(m[3] for m in members)) -
++                        min(member[2], *(m[2] for m in members)) > FACT_SPAN):
++                    close(base)
++                if abs(member[2]) <= FACT_SPAN * 2 - 32:
++                    open_.setdefault(base, []).append(member)
++            for register in writes:
++                close(register)
++        for base in list(open_):
++            close(base)
++        # A register serves one group at a time: the longest first.
++        for host in HBS:
++            groups = self._assign_groups(groups, host, spans)
++
++    def _assign_groups(self, groups: list, host: int, spans: list) -> list:
++        """Give `host` to the groups it can serve; the rest comes back."""
++        taken: list[tuple[int, int]] = []
++        rest: list[list] = []
++        original = list(groups)
++        while groups:
++            groups.sort(key=lambda group: (-len(group[1]), group[1][0][0]))
++            write, members = groups.pop(0)
++            pieces: list[list] = [[]]
++            for member in members:
++                inside = any(a <= member[0] <= b for a, b in taken)
++                if inside or (pieces[-1] and any(
++                        pieces[-1][-1][0] < a < member[0] for a, _ in taken)):
++                    pieces.append([])
++                if not inside:
++                    pieces[-1].append(member)
++            pieces = [piece for piece in pieces if len(piece) > 1]
++            if len(pieces) != 1 or len(pieces[0]) != len(members):
++                for piece in pieces:
++                    stores = any(not m[4] and m[1] == piece[0][1]
++                                 for m in piece)
++                    if not stores:
++                        piece = [m for m in piece if m[4]]
++                    if len(piece) > 1:
++                        groups.append([stores, piece])
++                continue
++            for member in members:
++                self.facts[member[5]] = Fact("base", host=host)
++            self.facts[members[0][5]] = Fact(
++                "base", True, min(m[2] for m in members),
++                max(m[3] for m in members), write, host)
++            taken.append((members[0][0], members[-1][0]))
++        spans.extend(taken)
++        # What is left of each group, for the next register.
++        for write, members in original:
++            left = [m for m in members if m[5] not in self.facts]
++            if len(left) > 1:
++                write = any(not m[4] and m[1] == left[0][1] for m in left)
++                if not write:
++                    left = [m for m in left if m[4]]
++                if len(left) > 1:
++                    rest.append([write, left])
++        return rest
++
++    def _emit_twins(self, first: int, last: int) -> None:
++        """The second code of the instructions from `first` to `last`."""
++        asm = self.asm
++        self.cold = True
++        start = len(asm._w)
++        falls_through = True
++        for offset in range(first, last + 4, 4):
++            self.cur = offset
++            asm.label(self.lab("C", offset))
++            self.slot_word = -1
++            falls_through = self._classify(offset, self.words[offset])
++            if self.slot_word >= 0:
++                asm._here()
++                length = len(asm._w) - self.slot_word - 1
++                if length > 63:
++                    raise A.AsmError("the code after a probe is too long")
++                asm._w[self.slot_word] |= length << 26
++        if falls_through:
++            asm.b(self.goto_label(last + 4))
++        self.cold = False
++        self.tag("cold", start)
++        self.stats.words["cold"] += len(asm._w) - start
++
++    def _miss(self, offset: int) -> str:
++        """Where a check that fails goes: the instruction's second code."""
++        if offset not in self.twins or self.cold:
++            raise A.AsmError(f"no second code at {offset:#x}")
++        return self.lab("C", offset)
++
++    def _probe(self, offset: int, access: str, total: int, stack: bool
++               ) -> None:
++        """In the second code: T2 = the host address of the `total` bytes at
++        the guest address in T0. The word after the branch is the
++        instruction's place, and how many words further the next
++        instruction's code begins (_emit_twins)."""
++        asm = self.asm
++        self.probes.add((access, total, stack))
++        asm.word(A.adr_word(T1, 12))
++        asm.b(probe_label(access, total, stack))
++        place = (offset - self.table_base) // 4
++        if place >> 26:
++            raise A.AsmError("a library of more than 256 MiB")
++        asm.word(place)
++        self.slot_word = len(asm._w) - 1
++
++    def _check_stack(self, offset: int, fact: Fact) -> None:
++        """Go to the second code unless the bytes from `lo` to `hi` around SP
++        lie in the page of HSP."""
++        asm = self.asm
++        before = len(asm._w)
++        away = self._miss(offset)
++        if fact.hi > 16:
++            # HSP_NONE is the last byte of a page.
++            asm.word(A.and_ones(T0, HSP, 12))
++            target = T1 if fact.lo < 0 else T0
++            asm.word(A.add_imm(target, T0, fact.hi - 1))
++            asm.tbz(target, 12, away, nz=True)
++        else:
++            asm.tbz(HSP, 0, away, nz=True)
++            if fact.lo < 0:
++                asm.word(A.and_ones(T0, HSP, 12))
++        if fact.lo < 0:
++            asm.word(A.add_imm(T0, T0, -fact.lo, sub=True))
++            asm.tbz(T0, 12, away, nz=True)
++        self.tag("sp.check", before)
++
++    def _check_base(self, offset: int, fact: Fact, base: int) -> None:
++        """HB = the host address of the byte the base register names, or go to
++        the second code: the bytes from `lo` to `hi` around it must lie in one
++        page that has its entry."""
++        asm = self.asm
++        before = len(asm._w)
++        if base in VIRTUAL:
++            self._load_guest(T0, base)
++            base = T0
++        first = base
++        if fact.lo:
++            self._add_immediate(T1, base, fact.lo)
++            first = T1
++        asm.word(A.ubfx(T2, first, 12, 14))
++        asm.word(A.add_reg(T2, TLB, T2, shift=0, amount=5))
++        asm.word(A.ldp_x(T1, fact.host, T2, 16 if fact.write else 0))
++        asm.word(A.add_reg(fact.host, fact.host, base))
++        last = base
++        if fact.hi != 1:
++            self._add_immediate(T0, base, fact.hi - 1)
++            last = T0
++        asm.word(A.eor_reg(T1, T1, last, shift=1, amount=12))
++        asm.cbz(T1, self._miss(offset), nz=True)
++        self.tag("mem.probe", before)
++
++    def _shared_access(self, offset: int, word: int, fact: Fact, base: int,
++                       pair: bool, vector: int, load: bool, change: int
++                       ) -> bool:
++        """An access whose page a check has seen: the guest's instruction, off
++        HSP or HB."""
++        asm = self.asm
++        if fact.kind == "sp":
++            if fact.lead:
++                self._check_stack(offset, fact)
++            host = HSP
++        else:
++            if fact.lead:
++                self._check_base(offset, fact, base)
++            host = fact.host
++        before = len(asm._w)
++        patched = (word & ~(31 << 5)) | host << 5
++        borrowed = []
++        if not vector:
++            scratch = [T0, T1]
++            for lsb in (0, 10) if pair else (0,):
++                guest = (word >> lsb) & 31
++                if guest in VIRTUAL:
++                    register = scratch.pop(0)
++                    borrowed.append((register, guest))
++                    patched = (patched & ~(31 << lsb)) | register << lsb
++        if not load:
++            for register, guest in borrowed:
++                self._load_guest(register, guest)
++        asm.word(patched)
++        self.tag("mem.access", len(asm._w) - 1)
++        if load:
++            for register, guest in borrowed:
++                self._store_guest(register, guest)
++        if change:
++            self._add_immediate(GSP, GSP, change)
++        self.tag("mem.access", before)
++        self.stats.inlined += 1
++        self.stats.kinds["pair" if pair else "mem"] += 1
+         return True
+ 
+-    def _close_run(self, members: list) -> None:
+-        lo = min(m[2] for _, m in members)
+-        end = max(m[2] + m[3] for _, m in members)
+-        leader = members[0][0]
+-        first = members[0][1]
+-        run = Run(leader, [offset for offset, _ in members], first[1],
+-                  first[0], lo, end - lo)
+-        self.runs[leader] = run
+-        for offset, _ in members[1:]:
+-            self.run_follower[offset] = leader
+-        self.stats.runs += 1
+-        self.stats.run_members += len(members)
++    def _new_stack(self) -> None:
++        """HSP after a change of SP that no check covers."""
++        self.asm.word(A.adr_word(T1, 8))
++        self.asm.b("STACK")
+ 
+     # labels
+     def tag(self, kind: str, start: int) -> None:
+         """Give the words emitted since `start` that have no kind this one."""
++        if self.cold:
++            return
+         end = len(self.asm._w)
+         census = self.census
+         if len(census) < end:
+@@ -1168,6 +1466,12 @@ class Library:
+         # The branch charges the budget where the target is a charge point.
+         return self.lab("G" if target in self.charge else "E", target)
+ 
++    def entry_label(self, offset: int) -> str:
++        """Where the entry table leads for an instruction."""
++        if offset in self.inner:
++            return self.lab("C", offset)
++        return self.direct_label(offset)
++
+     def pg_label(self, target: int) -> str:
+         return f"L{self.index}PG{self.fn_start:x}_{target:x}"
+ 
+@@ -1220,10 +1524,10 @@ class Library:
+         page) only find the library in the blob's hash.
+         """
+         asm = self.asm = A.Assembler()
++        self.probes = set()
+         self.i8mm_native.clear()
+         self.i8mm_stepped.clear()
+         self.xb_emitted = {}
+-        self.refill_used = set()
+         asm.label("UNIT")
+         emit_exits(asm, self)
+         self.tag("exits", 0)
+@@ -1235,8 +1539,8 @@ class Library:
+         self.stats.words["mops_thunks"] += len(asm._w) - before
+         self.tag("mops.thunk", before)
+         before = len(asm._w)
+-        emit_refill_stubs(asm, self)
+-        self.tag("stub.refill", before)
++        emit_probes(asm, self)
++        self.tag("stub.probe", before)
+         before = len(asm._w)
+         asm.label("TAB")
+         asm.data(bytes(self.table_bytes()))
+@@ -1256,7 +1560,7 @@ class Library:
+             unit = bytearray(asm.resolve())
+             table_at = asm.label_address("TAB")
+             entries = {offset: asm.label_address(
+-                self.lab("G" if offset in self.charge else "E", offset))
++                self.entry_label(offset))
+                 for offset in self.entry_labels}
+             rows_at = {group: asm.label_address(f"TR{group:x}")
+                        for group in emitted}
+@@ -1310,8 +1614,7 @@ class Library:
+         high: dict[int, int] = {}
+         for offset in self.entry_labels:
+             group = (offset - self.table_base) // (4 * GROUP_WORDS)
+-            at = labels[self.lab("G" if offset in self.charge else "E",
+-                                 offset)]
++            at = labels[self.entry_label(offset)]
+             if group not in low or at < low[group]:
+                 low[group] = at
+             if at > high.get(group, 0):
+@@ -1331,8 +1634,7 @@ class Library:
+             for word in range(group * GROUP_WORDS, (group + 1) * GROUP_WORDS):
+                 offset = self.table_base + 4 * word
+                 if offset in have:
+-                    asm.b(self.lab("G" if offset in self.charge else "E",
+-                                   offset))
++                    asm.b(self.entry_label(offset))
+                 else:
+                     asm.word(0)
+         self.tag("table", before)
+@@ -1375,12 +1677,14 @@ class Library:
+     def _emit_function(self, function: elf64.Function) -> None:
+         asm = self.asm
+         self.fn_start = function.start
+-        self.fn_mm = []
+         self.fn_xu = set()
+         self.fn_xb = set()
+         self.fn_pg = set()
+         self.fn_ma = []
+         self.fn_st = []
++        # A computed jump may land anywhere in a function that has one.
++        indirect = any((self.words[at] & 0xfffffc1f) == 0xd61f0000
++                       for at in range(function.start, function.end, 4))
+         last_falls_through = True
+         for offset in range(function.start, function.end, 4):
+             word = self.words[offset]
+@@ -1399,20 +1703,10 @@ class Library:
+                 asm.tbz(BUD, 63, self.lab("XU", offset), nz=True)
+                 self.tag("charge", before)
+                 self.stats.words["charge"] += 2
+-            asm.label(self.lab("E", offset))
+-            if self.count_retired:
+-                before = len(asm._w)
+-                asm.word(A.ldr_x(T2, 31, SLOT_COUNT))
+-                asm.word(A.str_x(T2, 31, SLOT_SAVED))
+-                asm.word(A.add_imm(T2, T2, 1))
+-                asm.word(A.str_x(T2, 31, SLOT_COUNT))
+-                self.tag("count", before)
+-                self.stats.words["count"] += 4
+-            if self.count_runs and offset in self.runs:
+-                self._count_run(self.runs[offset])
+-            elif self.count_runs and offset in self.run_follower:
+-                self._count_member()
+-            self.entry_labels.append(offset)
++            if offset not in self.inner:
++                asm.label(self.lab("E", offset))
++            if offset not in self.inner or indirect:
++                self.entry_labels.append(offset)
+             self.stats.instructions += 1
+             last_falls_through = self._emit_instruction(offset, word)
+         if last_falls_through:
+@@ -1420,96 +1714,12 @@ class Library:
+             before = len(asm._w)
+             asm.b(self.goto_label(function.end))
+             self.tag("branch", before)
++        for first, last in self.regions.get(function.start, ()):
++            self._emit_twins(first, last)
+         before = len(asm._w)
+         self._emit_stubs(function)
+         self.stats.words["stubs"] += len(asm._w) - before
+ 
+-    def _count_tag(self, ea: int) -> None:
+-        """Diagnostics: count an access off a register other than SP in the
+-        count word's bits 16 to 30, one whose address has a tag in the top
+-        byte in bits 32 to 47, and one whose tag-or-not differs from the
+-        entry's previous such access in bits 48 to 62. Bit 63 keeps the tag
+-        state of the last access and bit 31 whether there was one: the first
+-        access of an entry has no previous to differ from. The flags and `ea`
+-        stay untouched."""
+-        asm = self.asm
+-        before = len(asm._w)
+-        first = f"L{self.index}TF{self.cur:x}"
+-        done = f"L{self.index}TD{self.cur:x}"
+-        asm.word(A.lsr_imm(T1, ea, 56))
+-        asm.word(A.add_imm(T1, T1, 255))
+-        asm.word(A.lsr_imm(T1, T1, 8))
+-        asm.word(A.ldr_x(T2, 31, SLOT_COUNT))
+-        asm.word(A.add_imm(T2, T2, 16, shift12=True))
+-        asm.word(A.add_reg(T2, T2, T1, shift=0, amount=32))
+-        asm.tbz(T2, 31, first)
+-        asm.word(A.eor_reg(T1, T1, T2, shift=1, amount=63))
+-        asm.word(A.add_reg(T2, T2, T1, shift=0, amount=48))
+-        asm.word(A.eor_reg(T2, T2, T1, shift=0, amount=63))
+-        asm.b(done)
+-        asm.label(first)
+-        asm.word(A.eor_reg(T2, T2, T1, shift=0, amount=63))
+-        asm.word(A.orr_bit(T2, T2, 31))
+-        asm.label(done)
+-        asm.word(A.str_x(T2, 31, SLOT_COUNT))
+-        self.tag("count", before)
+-        self.stats.words["count"] += len(asm._w) - before
+-
+-    def _count_member(self) -> None:
+-        """Diagnostics: at a run's member that is not its first, count the
+-        member (bits 48 to 63 of the count word). Each member counts itself
+-        where the retired count counts the instruction, so an instruction
+-        that the engine runs, or that starts again after a refill, gives it
+-        back with the rest of what it counted (the saved count). The flags
+-        are the guest's and stay untouched."""
+-        asm = self.asm
+-        before = len(asm._w)
+-        asm.word(A.ldr_x(T2, 31, SLOT_COUNT))
+-        asm.word(A.movz(T0, 1, 3))
+-        asm.word(A.add_reg(T2, T2, T0))
+-        asm.word(A.str_x(T2, 31, SLOT_COUNT))
+-        self.tag("count", before)
+-        self.stats.words["count"] += len(asm._w) - before
+-
+-    def _count_run(self, run: Run) -> None:
+-        """Diagnostics: at a run's first instruction, count the run (bits
+-        16 to 31 of the count word), its first member (bits 48 to 63; the
+-        others count themselves, _count_member) and, when its bytes from the
+-        lowest offset to the end of the highest lie on two pages, the
+-        crossing (bits 32 to 47). An entry starts at most a few thousand
+-        instructions, so no field overflows into the next. The flags are the
+-        guest's and stay untouched."""
+-        asm = self.asm
+-        before = len(asm._w)
+-        base_g = self._resolve(run.base, True)
+-        if base_g in VIRTUAL:
+-            self._load_guest(T0, base_g)
+-            source = T0
+-        else:
+-            source = run.base
+-        if run.lo:
+-            self._add_immediate(T0, source, run.lo)
+-        elif source != T0:
+-            asm.word(A.add_imm(T0, source, 0))
+-        if base_g != "sp":
+-            asm.word(A.ubfx(T0, T0, 0, 56))
+-        asm.word(A.add_imm(T1, T0, run.span - 1))
+-        asm.word(A.eor_reg(T1, T1, T0))
+-        asm.word(A.lsr_imm(T1, T1, 12))
+-        asm.word(A.ldr_x(T2, 31, SLOT_COUNT))
+-        asm.word(A.movz(T0, 1, 1))
+-        asm.word(A.add_reg(T2, T2, T0))
+-        asm.word(A.movz(T0, 1, 3))
+-        asm.word(A.add_reg(T2, T2, T0))
+-        skip = f"L{self.index}RC{run.leader:x}"
+-        asm.cbz(T1, skip, sf=1)
+-        asm.word(A.movz(T0, 1, 2))
+-        asm.word(A.add_reg(T2, T2, T0))
+-        asm.label(skip)
+-        asm.word(A.str_x(T2, 31, SLOT_COUNT))
+-        self.tag("count", before)
+-        self.stats.words["count"] += len(asm._w) - before
+-
+     # classification of one instruction; returns whether it falls through
+     def _emit_instruction(self, offset: int, word: int) -> bool:
+         steps = self.stats.steps
+@@ -1664,10 +1874,6 @@ class Library:
+             # open, the engine raises an illegal instruction at the others
+             # and the host would raise it, so they stay with the engine.
+             return []
+-        if cls in SHA512_CLASSES and feature == "FEAT_SHA512":
+-            # All four forms name only vector registers. The runtime
+-            # requires FEAT_SHA512 before admitting the blob.
+-            return []
+         if cls in SIMD_CLASSES and feature in SIMD_FEATURES:
+             if cls == "asimdins" and not (word >> 29) & 1:
+                 # INS (general), DUP (general), SMOV and UMOV (op = 0); INS
+@@ -1689,6 +1895,8 @@ class Library:
+     def _step(self, offset: int, cause: str) -> bool:
+         """Leave at this instruction with committed state: the engine runs it."""
+         self._exit_to(offset, "EXIT_STEP")
++        if self.cold:
++            return False
+         self.step_list.append((offset, cause))
+         self.stats.steps += 1
+         self.stats.steps_by_cause[cause] += 1
+@@ -1752,38 +1960,56 @@ class Library:
+ 
+     # --- plain instructions ---------------------------------------------------
+     def _copy(self, offset: int, word: int, encoding, fields) -> bool:
++        asm = self.asm
++        fact = None if self.cold else self.facts.get(offset)
+         needed: list = []
++        patched = word
+         for lsb, sp_capable in fields:
+             guest = self._resolve((word >> lsb) & 31, sp_capable)
+-            if guest in VIRTUAL and guest not in needed:
++            if guest == "sp":
++                patched = (patched & ~(31 << lsb)) | (GSP << lsb)
++            elif guest in VIRTUAL and guest not in needed:
+                 needed.append(guest)
+-        if not needed:
+-            self.asm.word(word)
+-            self.tag("insn", len(self.asm._w) - 1)
+-        elif len(needed) > len(SCRATCH):
++        if len(needed) > len(SCRATCH):
+             return self._step(offset, "operands")
+-        else:
+-            mapping = dict(zip(needed, SCRATCH))
+-            patched = word
+-            for guest in needed:
++        written = {self._resolve(word & 31, sp_capable)
++                   for lsb, sp_capable in fields if lsb == 0}
++        if fact is not None:
++            # SP plus a constant, in a stretch that has checked where it goes.
++            if fact.lead:
++                self._check_stack(offset, fact)
++            asm.word((patched & ~0x3ff) | HSP << 5 | HSP)
++        mapping = dict(zip(needed, SCRATCH))
++        for guest in needed:
++            # A register that is only written need not be read.
++            if any(self._resolve((word >> lsb) & 31, sp_capable) == guest
++                   for lsb, sp_capable in fields if lsb) or \
++                    self._reads_destination(word, encoding):
+                 self._load_guest(mapping[guest], guest)
+-            for lsb, sp_capable in fields:
+-                guest = self._resolve((word >> lsb) & 31, sp_capable)
+-                if guest in mapping:
+-                    patched = (patched & ~(31 << lsb)) | (mapping[guest] << lsb)
+-            self.asm.word(patched)
+-            self.tag("insn", len(self.asm._w) - 1)
+-            written = {self._resolve(word & 31, sp_capable)
+-                       for lsb, sp_capable in fields if lsb == 0}
+-            for guest in needed:
+-                if guest in written:
+-                    self._store_guest(mapping[guest], guest)
+-            if "sp" in written and (word & 31) == 31:
+-                self._sp_aligned_after(offset, word, encoding, mapping["sp"])
++        for lsb, sp_capable in fields:
++            guest = self._resolve((word >> lsb) & 31, sp_capable)
++            if guest in mapping:
++                patched = (patched & ~(31 << lsb)) | (mapping[guest] << lsb)
++        asm.word(patched)
++        self.tag("insn", len(asm._w) - 1)
++        for guest in needed:
++            if guest in written:
++                self._store_guest(mapping[guest], guest)
++        if "sp" in written and fact is None:
++            self._sp_aligned_after(offset, word, encoding, GSP)
++            self._new_stack()
+         self.stats.inlined += 1
+         self.stats.kinds[encoding.mnemonic] += 1
+         return True
+ 
++    @staticmethod
++    def _reads_destination(word: int, encoding) -> bool:
++        """MOVK and BFM keep part of the register they write."""
++        cls = encoding.decode_class
++        return (cls == "movewide" and (word >> 29) & 3 == 3) or \
++            (cls == "bitfield" and (word >> 29) & 3 == 1) or \
++            cls not in BASE_COPY_CLASSES
++
+     def _sp_aligned_after(self, offset: int, word: int, encoding,
+                           register: int) -> None:
+         """Keep the invariant that AOT code runs with a 16-byte aligned SP.
+@@ -1882,16 +2108,18 @@ class Library:
+         asm = self.asm
+         rn = (word >> 5) & 31
+         self.fn_xu.add(offset)
+-        asm.word(A.add_imm(BUD, BUD, RUN_LIMIT + 1, sub=True))
++        asm.word(A.add_imm(BUD, BUD, INDIRECT_CHARGE, sub=True))
+         asm.tbz(BUD, 63, self.lab("XU", offset), nz=True)
+         guest = self._resolve(rn, False)
++        # Most of them return through x30, which has a routine of its own.
++        returns = rn == 30 and mnemonic != "BLR"
+         if guest in VIRTUAL:
+             self._load_guest(T0, guest)
+-        else:
++        elif not returns:
+             asm.word(A.mov_reg(T0, rn))
+         if mnemonic == "BLR":
+             self._materialize(30, offset + 4)
+-        asm.b("IND")
++        asm.b("IND_LINK" if returns else "IND")
+         self.stats.inlined += 1
+         self.stats.kinds[mnemonic.lower()] += 1
+         return False
+@@ -1974,6 +2202,13 @@ class Library:
+             operands = [self._resolve(rt, False)]
+             if pair:
+                 operands.append(self._resolve(rt2, False))
++        fact = None if self.cold else self.facts.get(offset)
++        if fact is not None:
++            return self._shared_access(
++                offset, word, fact, base, pair, vector, load,
++                imm if wb_mode != "none" else 0)
++        if base_g == "sp":
++            base = GSP
+         base_virtual = base_g in VIRTUAL
+         virtual_operands = [o for o in operands if o in VIRTUAL]
+         if pair and base_virtual and virtual_operands and wb_mode != "none":
+@@ -2022,45 +2257,15 @@ class Library:
+                 self._add_immediate(T0, host_base, effective)
+                 ea = T0
+         # ---- the probe. The engine keys its entries by the address without
+-        # its top byte (TBI is on for every Android process, and the executor
+-        # enters AOT code only then) and strips it for every base but SP, so
+-        # the probe and the access use that address. An access that spans
+-        # bytes is probed by the page of its final byte: the direct index never
+-        # puts neighbouring pages in one entry (darwin/memory/tlb.hpp), so a
+-        # crossing is a miss. A miss restarts the instruction from its entry
+-        # after the host fills the entry, or steps it when the host cannot.
++        # its top byte. An address that has a tag there finds no entry here and
++        # goes to the second code, which strips it: the guest's kernel does not
++        # let the C library tag what it allocates (kernel/overlay), so tags
++        # are rare. The entry is that of the last byte's page and its key is
++        # compared with the page of the first: neighbouring pages have
++        # different entries (darwin/memory/tlb.hpp), so a crossing is a miss.
+         self.tag("mem.ea", census_start)
+-        if self.count_tags and literal is None and base_g != "sp":
+-            self._count_tag(ea)
+         census_start = len(asm._w)
+-        if literal is None and base_g != "sp":
+-            asm.word(A.ubfx(T0, ea, 0, 56))
+-        entry = 0 if load else 16
+-        # A scalar of more than one byte is indexed by the page of its last
+-        # byte and its tag compared with the page of its first, which T0 keeps
+-        # for the access (register-offset form: the host delta of the entry
+-        # plus the guest address): neighbouring pages have different direct
+-        # slots, so an access that crosses a page finds the slot of the second
+-        # page holding another page and misses, and the probe needs no add on
+-        # T0 or the delta. A stack access in one granule needs no last byte at
+-        # all. A pair adds the delta itself, so it keeps the first form.
+-        flip = total > 1 and not pair and not short
+-        first = short or flip
+-        self.fn_mm.append((offset, "LOAD" if load else "STORE", total, first))
+-        if flip:
+-            asm.word(A.add_imm(T1, T0, total - 1))
+-            asm.word(A.ubfx(T2, T1, 12, 14))
+-        else:
+-            asm.word(A.ubfx(T2, T0, 12, 14))
+-        asm.word(A.add_reg(T2, TLB, T2, shift=0, amount=5))
+-        asm.word(A.ldp_x(T1, T2, T2, entry))
+-        if pair and not short:
+-            asm.word(A.add_reg(T2, T2, T0))
+-            asm.word(A.add_imm(T0, T0, total - 1))
+-        elif short and pair:
+-            asm.word(A.add_reg(T2, T2, T0))
+-        asm.word(A.eor_reg(T1, T1, T0, shift=1, amount=12))
+-        asm.cbz(T1, self.lab("MM", offset), sf=1, nz=True)
++        self._probe_at(offset, ea, total, not load, base_g == "sp", short, pair)
+         self.tag("mem.probe", census_start)
+         census_start = len(asm._w)
+         # ---- the access, through the entry's host delta
+@@ -2097,9 +2302,10 @@ class Library:
+                     self._load_guest(T1, guest_rt)
+             elif guest_rt == "zr":
+                 host_rt = 31
++            place = 1 << 24 if self.cold else \
++                (1 << 21) | (ea << 16) | (0b011 << 13) | (0b10 << 10)
+             asm.word((size << 30) | (0b111 << 27) | (vector << 26) |
+-                     (mem_opc << 22) | (1 << 21) | (T0 << 16) |
+-                     (0b011 << 13) | (0b10 << 10) | (T2 << 5) | host_rt)
++                     (mem_opc << 22) | place | (T2 << 5) | host_rt)
+             if guest_rt in VIRTUAL and load:
+                 self._store_guest(T1, guest_rt)
+         self.tag("mem.access", census_start)
+@@ -2111,10 +2317,12 @@ class Library:
+                 self._load_guest(T0, base_g)
+                 self._add_immediate(T0, T0, imm)
+                 self._store_guest(T0, base_g)
+-                if base_g == "sp" and imm % 16:
+-                    self._guard_sp(offset, T0)
+             else:
+                 self._add_immediate(base, base, imm)
++                if base_g == "sp":
++                    if imm % 16:
++                        self._guard_sp(offset, GSP)
++                    self._new_stack()
+         self.tag("mem.wb", census_start)
+         self.stats.inlined += 1
+         self.stats.kinds["pair" if pair else "mem"] += 1
+@@ -2146,17 +2354,7 @@ class Library:
+             host_base = base
+         self.tag("mem.ea", census_start)
+         census_start = len(asm._w)
+-        asm.word(A.ubfx(T0, host_base, 0, 56))
+-        entry = 0 if load else 16
+-        self.fn_mm.append((offset, "LOAD" if load else "STORE", total, False))
+-        asm.word(A.ubfx(T2, T0, 12, 14))
+-        asm.word(A.add_reg(T2, TLB, T2, shift=0, amount=5))
+-        asm.word(A.ldp_x(T1, T2, T2, entry))
+-        asm.word(A.add_reg(T2, T2, T0))
+-        if total > 1:
+-            asm.word(A.add_imm(T0, T0, total - 1))
+-        asm.word(A.eor_reg(T1, T1, T0, shift=1, amount=12))
+-        asm.cbz(T1, self.lab("MM", offset), sf=1, nz=True)
++        self._probe_at(offset, host_base, total, not load)
+         self.tag("mem.probe", census_start)
+         census_start = len(asm._w)
+         # The same instruction without its post-index, on the host address.
+@@ -2201,20 +2399,39 @@ class Library:
+             source = T0
+         else:
+             source = base_field
+-        asm.word(A.ubfx(T0, source, 0, 56))
+         if n > 1:
+-            asm.word(A.ubfx(T1, T0, 0, n.bit_length() - 1))
+-            asm.cbz(T1, self.lab("ST", offset), sf=1, nz=True)
+-            self.fn_st.append(offset)
+-        asm.word(A.ubfx(T2, T0, 12, 14))
++            asm.word(A.ubfx(T1, source, 0, n.bit_length() - 1))
++            if self.cold:
++                asm.cbz(T1, self.lab("ST", offset), sf=1, nz=True)
++                self.fn_st.append(offset)
++            else:
++                asm.cbz(T1, self._miss(offset), sf=1, nz=True)
++        self._probe_at(offset, source, n, write)
++
++    def _probe_at(self, offset: int, address: int, total: int, write: bool,
++                  stack: bool = False, short: bool = False,
++                  add: bool = True) -> None:
++        """T2 = the host address of the `total` bytes at the guest address in
++        `address`; T0 and T1 are scratch. `short` says that they cannot cross a
++        page. Without `add` the main code leaves the difference of the two
++        addresses in T2."""
++        asm = self.asm
++        if self.cold:
++            if address != T0:
++                asm.word(A.mov_reg(T0, address))
++            self._probe(offset, "STORE" if write else "LOAD", total, stack)
++            return
++        last = address
++        if total > 1 and not short:
++            asm.word(A.add_imm(T1, address, total - 1))
++            last = T1
++        asm.word(A.ubfx(T2, last, 12, 14))
+         asm.word(A.add_reg(T2, TLB, T2, shift=0, amount=5))
+         asm.word(A.ldp_x(T1, T2, T2, 16 if write else 0))
+-        asm.word(A.add_reg(T2, T2, T0))
+-        if n > 1:
+-            asm.word(A.add_imm(T0, T0, n - 1))
+-        asm.word(A.eor_reg(T1, T1, T0, shift=1, amount=12))
+-        asm.cbz(T1, self.lab("MM", offset), sf=1, nz=True)
+-        self.fn_mm.append((offset, "STORE" if write else "LOAD", n, False))
++        asm.word(A.eor_reg(T1, T1, address, shift=1, amount=12))
++        asm.cbz(T1, self._miss(offset), sf=1, nz=True)
++        if add:
++            asm.word(A.add_reg(T2, T2, address))
+ 
+     def _ordered(self, offset: int, word: int) -> bool:
+         """LDAR and STLR of a byte, halfword, word or doubleword."""
+@@ -2403,18 +2620,6 @@ class Library:
+             self.tag("gate", before)
+             self.stats.words["gate"] += 1
+         before = len(asm._w)
+-        for offset, kind, total, first in self.fn_mm:
+-            # The thunk gets the instruction's slot in the entry table in T1
+-            # and the access in the routine it enters.
+-            asm.label(self.lab("MM", offset))
+-            slot = offset - self.table_base
+-            asm.word(A.movz(T1, slot & 0xffff))
+-            chunk = slot >> 16
+-            self.refill_used.add((kind, total, chunk, first))
+-            asm.b(f"REFILL_{kind}_{total}" + ("F" if first else "") +
+-                  (f"_{chunk}" if chunk else ""))
+-        self.tag("stub.mm", before)
+-        before = len(asm._w)
+         for offset in self.fn_st:
+             asm.label(self.lab("ST", offset))
+             self._exit_to(offset, "EXIT_STEP")
+@@ -2425,7 +2630,7 @@ class Library:
+             self._exit_to(offset, "EXIT_BUDGET")
+         self.tag("stub.xu", before)
+         before = len(asm._w)
+-        for offset in self.fn_ma:
++        for offset in sorted(set(self.fn_ma)):
+             asm.label(self.lab("MA", offset))
+             self._exit_to(offset + 4, "EXIT_BRANCH")
+         self.tag("stub.ma", before)
+@@ -2440,7 +2645,7 @@ class Library:
+ # ---- the entry and exit routines -----------------------------------------
+ 
+ def _entry_jump(asm: A.Assembler, off: int, table: int, page: int,
+-                none: str | None = None) -> None:
++                none: str | None = None, go: bool = True) -> None:
+     """Branch to the native code of the source word at byte offset `off`
+     (register `off`, clobbered) through the entry table; `table` and `page`
+     are scratch. With `none`, a word without an entry branches there (with
+@@ -2457,7 +2662,69 @@ def _entry_jump(asm: A.Assembler, off: int, table: int, page: int,
+         asm.cbz(off, none, sf=0, nz=False)
+     asm.word(A.add_reg(page, table, page))
+     asm.word(A.add_reg(page, page, off, shift=0, amount=2))
+-    asm.word(A.br(page))
++    if go:
++        asm.word(A.br(page))
++
++
++def probe_label(access: str, total: int, stack: bool) -> str:
++    return f"PROBE_{'STACK_' if stack else ''}{access}_{total}"
++
++
++def emit_stack(asm: A.Assembler, name: str) -> None:
++    """HSP = the host address of the byte at SP when its page has an entry for
++    writing, else HSP_NONE. Changes T0."""
++    asm.word(A.ubfx(HSP, GSP, 12, 14))
++    asm.word(A.add_reg(HSP, TLB, HSP, shift=0, amount=5))
++    asm.word(A.ldp_x(T0, HSP, HSP, 16))
++    asm.word(A.eor_reg(T0, T0, GSP, shift=1, amount=12))
++    asm.word(A.add_reg(HSP, HSP, GSP))
++    asm.cbz(T0, name)
++    asm.word(A.movz(HSP, HSP_NONE))
++    asm.label(name)
++
++
++def emit_probes(asm: A.Assembler, library: "Library") -> None:
++    """The routines the second code probes through (Library._probe): T0 = the
++    guest address, T1 = where to go on, with the instruction's place in the word
++    before it. They leave the host address in T2 and change T0 and T1. A miss
++    asks the host for the entry and looks again; when the host cannot, the
++    instruction steps, and a page crossing is the host's to perform."""
++    asm.label("STACK")
++    emit_stack(asm, "STACK_DONE")
++    asm.word(A.br(T1))
++    for access, total, stack in sorted(library.probes):
++        name = probe_label(access, total, stack)
++        asm.label(name)
++        asm.word(A.str_x(T1, 31, SLOT_LR))
++        if not stack:
++            asm.word(A.ubfx(T0, T0, 0, 56))
++        asm.label(name + "_AGAIN")
++        last = T0
++        if total > 1:
++            asm.word(A.add_imm(T2, T0, total - 1))
++            last = T2
++        asm.word(A.ubfx(T2, last, 12, 14))
++        asm.word(A.add_reg(T2, TLB, T2, shift=0, amount=5))
++        asm.word(A.ldp_x(T1, T2, T2, 16 if access == "STORE" else 0))
++        asm.word(A.eor_reg(T1, T1, T0, shift=1, amount=12))
++        asm.cbz(T1, name + "_MISS", nz=True)
++        asm.word(A.add_reg(T2, T2, T0))
++        if stack:
++            # The stack is in use here: find its page again.
++            asm.tbz(HSP, 0, name + "_HAS")
++            emit_stack(asm, name + "_HAS")
++        asm.word(A.ldr_x(T1, 31, SLOT_LR))
++        asm.word(A.br(T1))
++        asm.label(name + "_MISS")
++        if total > 1:
++            asm.word(A.add_imm(T0, T0, total - 1))
++        asm.word(A.movz(T2, int(access == "STORE") | total << 8))
++        # The word after the branch.
++        asm.word(A.adr_word(T1, 8))
++        asm.b("PREFILL")
++        if total > 1:
++            asm.word(A.add_imm(T0, T0, total - 1, sub=True))
++        asm.b(name + "_AGAIN")
+ 
+ 
+ def emit_enter(asm: A.Assembler, layout: dict[str, int],
+@@ -2479,10 +2746,8 @@ def emit_enter(asm: A.Assembler, layout: dict[str, int],
+     asm.word(A.str_x(4, 31, SLOT_BUD0))
+     asm.word(A.str_x(5, 31, SLOT_XTAB))
+     asm.word(A.str_x(6, 31, SLOT_PSTATE))
+-    if count_retired:
+-        asm.word(A.str_x(31, 31, SLOT_COUNT))
+-    asm.word(A.mov_reg(TLB, 1))
+-    asm.word(A.mov_reg(BUD, 4))
++    asm.word(A.ldr_x(9, 5, XTAB_BRANCHES))
++    asm.word(A.str_x(9, 31, SLOT_BRANCHES))
+     asm.word(A.mov_reg(T0, 3))
+     asm.word(A.mov_reg(16, 0))
+     # activate the guest floating-point environment when it is not live
+@@ -2512,9 +2777,13 @@ def emit_enter(asm: A.Assembler, layout: dict[str, int],
+     for guest, slot in VSLOT.items():
+         asm.word(A.ldr_x(9, 16, cpu_regs + 8 * guest))
+         asm.word(A.str_x(9, 31, slot))
+-    asm.word(A.ldr_x(9, 16, L["UML_GADGET_CPU_SP"]))
+-    asm.word(A.str_x(9, 31, SLOT_SP))
+-    skip = {16, 18, 24, 25, 26, 27, 28}
++    asm.word(A.mov_reg(TLB, 1))
++    asm.word(A.mov_reg(BUD, 4))
++    asm.word(A.ldr_x(GSP, 16, L["UML_GADGET_CPU_SP"]))
++    asm.word(A.mov_reg(9, T0))
++    emit_stack(asm, "ENTER_STACK")
++    asm.word(A.mov_reg(T0, 9))
++    skip = {16} | set(VSLOT)
+     index = 0
+     while index <= 30:
+         if index in skip:
+@@ -2579,10 +2848,10 @@ def emit_exits(asm: A.Assembler, library: "Library") -> None:
+     asm.word(A.ldr_x(T2, 31, SLOT_CPU))
+     index = 0
+     while index <= 30:
+-        if index in (18, 24, 25, 26, 27, 28):
++        if index in VSLOT:
+             index += 1
+             continue
+-        if index + 1 <= 30 and (index + 1) not in (18, 24, 25, 26, 27, 28):
++        if index + 1 <= 30 and (index + 1) not in VSLOT:
+             asm.word(A.stp_x(index, index + 1, T2, cpu_regs + 8 * index))
+             index += 2
+         else:
+@@ -2591,8 +2860,7 @@ def emit_exits(asm: A.Assembler, library: "Library") -> None:
+     for guest, slot in VSLOT.items():
+         asm.word(A.ldr_x(TLB, 31, slot))
+         asm.word(A.str_x(TLB, T2, cpu_regs + 8 * guest))
+-    asm.word(A.ldr_x(TLB, 31, SLOT_SP))
+-    asm.word(A.str_x(TLB, T2, L["UML_GADGET_CPU_SP"]))
++    asm.word(A.str_x(GSP, T2, L["UML_GADGET_CPU_SP"]))
+     asm.word(A.mrs(TLB, "nzcv"))
+     asm.word(A.str_w(TLB, T2, L["UML_GADGET_CPU_NZCV"]))
+     asm.word(A.ldr_x(TLB, 31, SLOT_BIAS))
+@@ -2629,7 +2897,7 @@ def emit_exits(asm: A.Assembler, library: "Library") -> None:
+     #
+     # State the C++ call may change and the thunks therefore save: x0-x17,
+     # x30, NZCV and q0-q31 (the caller-saved set of the host ABI). They keep
+-    # nothing else: x19-x28 (BUD, TLB, T0-T2) and d8-d15 are callee-saved,
++    # nothing else: x19-x28 (T0-T2 among them) and d8-d15 are callee-saved,
+     # host x18 is never used, FPCR/FPSR belong to the guest while an entry is
+     # live and the callees do no floating point, and nothing below sp is
+     # touched.
+@@ -2655,85 +2923,108 @@ def emit_exits(asm: A.Assembler, library: "Library") -> None:
+             asm.word(A.movk(dst, library.table_base >> 16, 1))
+             asm.word(A.add_reg(dst, dst, src))
+ 
+-    # The host answers 1 when it filled the entry (the instruction restarts),
+-    # 2 when the access crosses a page (REFILL_CROSS) and 0 when the engine
+-    # must run the instruction.
+-    asm.label("REFILL")
+-    save()
+-    asm.word(A.ldr_x(9, 31, rf + SLOT_XTAB))
+-    asm.word(A.ldr_x(9, 9, XTAB_REFILL))
+-    asm.word(A.mov_reg(0, TLB))
+-    asm.word(A.mov_reg(1, T0))
+-    asm.word(A.mov_reg(2, T2))
+-    asm.word(A.blr(9))
+-    asm.word(CMP_X0_2)
+-    asm.bcond(COND_EQ, "REFILL_CROSS")
+-    asm.word(A.mov_reg(T2, 0))
+-    restore()
+-    asm.cbz(T2, "REFILL_FAIL", sf=1, nz=False)
+-    # T1 = the slot's byte offset; T0 and T2 are free here, the instruction
+-    # recomputes what it needs from its entry.
+-    if library.count_retired:
+-        # It starts again and counts itself again: give back what it counted.
+-        asm.word(A.ldr_x(T0, 31, SLOT_SAVED))
+-        asm.word(A.str_x(T0, 31, SLOT_COUNT))
+-    _entry_jump(asm, T1, T0, T2)
++    # T1 = the place of an instruction the engine must run, in bytes.
+     asm.label("REFILL_FAIL")
+     table_address(T0, T1)
+     asm.b("EXIT_STEP")
+ 
+-    # A page-crossing access (T0 = its last byte, T2 = its code, T1 = the
+-    # instruction's slot, the refill frame still pushed). The host performs
+-    # the access and its register writes from the saved registers; the guest
+-    # registers that live in x19-x23 and x29 go below the refill frame for it
+-    # and come back after. When it did the access, the code goes on at the
+-    # next instruction through the entry table: its page is the same (the
+-    # host refuses an instruction on a page's last word), and a word with no
+-    # entry leaves by the branch exit. Otherwise nothing changed and the
+-    # instruction steps.
+-    asm.label("REFILL_CROSS")
+-    asm.word(A.add_imm(31, 31, CROSS_EXTRA, sub=True))
+-    asm.word(A.stp_x(19, 20, 31, 0))
+-    asm.word(A.stp_x(21, 22, 31, 16))
+-    asm.word(A.stp_x(23, 29, 31, 32))
+-    asm.word(A.ldr_x(3, 31, CROSS_EXTRA + rf + SLOT_BIAS))
+-    asm.word(A.add_reg(3, 3, T1))
+-    table_address(4, 3)
+-    asm.word(A.mov_reg(3, 4))
++    def cross(place) -> None:
++        """An access that crosses a page (T0 = its last byte, T2 = its code, the
++        refill frame still pushed): the host performs it and its register
++        writes on the saved registers. The guest registers that live in x19-x25
++        and x29 go below the refill frame for it and come back after. `place`
++        sets x4 to the instruction's place in the library. T2 = whether the
++        access is done; when it is not, nothing changed."""
++        asm.word(A.add_imm(31, 31, CROSS_EXTRA, sub=True))
++        for index, pair in enumerate(((19, 20), (21, 22), (23, 24),
++                                      (25, 29))):
++            asm.word(A.stp_x(*pair, 31, 16 * index))
++        place()
++        asm.word(A.ldr_x(3, 31, CROSS_EXTRA + rf + SLOT_BIAS))
++        asm.word(A.add_reg(3, 3, 4))
++        table_address(4, 3)
++        asm.word(A.mov_reg(3, 4))
++        asm.word(A.ldr_x(0, 31, CROSS_EXTRA + 8 * TLB))
++        asm.word(A.mov_reg(1, T0))
++        asm.word(A.mov_reg(2, T2))
++        asm.word(A.add_imm(4, 31, 0))
++        asm.word(A.ldr_x(9, 31, CROSS_EXTRA + rf + SLOT_XTAB))
++        asm.word(A.ldr_x(9, 9, XTAB_CROSS))
++        asm.word(A.blr(9))
++        asm.word(A.mov_reg(T2, 0))
++        for index, pair in enumerate(((19, 20), (21, 22), (23, 24),
++                                      (25, 29))):
++            asm.word(A.ldp_x(*pair, 31, 16 * index))
++        asm.word(A.add_imm(31, 31, CROSS_EXTRA))
++        restore()
++
++    # The misses of the second code (emit_probes): T0 = the last byte's address,
++    # T2 = the code of the access, T1 = where to look again. The host answers 1
++    # when it filled the entry, 2 when the access crosses a page and 0 when the
++    # engine must run the instruction.
++    asm.label("PREFILL")
++    save()
++    asm.word(A.ldr_x(9, 31, rf + SLOT_XTAB))
++    asm.word(A.ldr_x(9, 9, XTAB_REFILL))
+     asm.word(A.mov_reg(0, TLB))
+     asm.word(A.mov_reg(1, T0))
+     asm.word(A.mov_reg(2, T2))
+-    asm.word(A.add_imm(4, 31, 0))
+-    asm.word(A.ldr_x(9, 31, CROSS_EXTRA + rf + SLOT_XTAB))
+-    asm.word(A.ldr_x(9, 9, XTAB_CROSS))
+     asm.word(A.blr(9))
++    asm.word(CMP_X0_2)
++    asm.bcond(COND_EQ, "PREFILL_CROSS")
+     asm.word(A.mov_reg(T2, 0))
+-    asm.word(A.ldp_x(19, 20, 31, 0))
+-    asm.word(A.ldp_x(21, 22, 31, 16))
+-    asm.word(A.ldp_x(23, 29, 31, 32))
+-    asm.word(A.add_imm(31, 31, CROSS_EXTRA))
+     restore()
+-    asm.cbz(T2, "REFILL_FAIL", sf=1, nz=False)
+-    asm.word(A.add_imm(T1, T1, 4))
+-    asm.word(A.str_x(T1, 31, SLOT_LR))
+-    span = library.table_end - library.table_base
+-    if (span >> 12) < 4096 and span % 4096 == 0:
+-        asm.word(A.add_imm(T2, T1, span >> 12, sub=True, shift12=True))
+-    else:
+-        asm.word(A.movz(T2, span & 0xffff))
+-        asm.word(A.movk(T2, (span >> 16) & 0xffff, 1))
+-        asm.word(A.add_reg(T2, T1, T2, sub=True))
+-    asm.tbz(T2, 63, "REFILL_NEXT_NONE", nz=False)
+-    _entry_jump(asm, T1, T0, T2, none="REFILL_NEXT_NONE")
+-    asm.label("REFILL_NEXT_NONE")
++    asm.cbz(T2, "PREFILL_FAIL")
++    asm.word(A.br(T1))
++    asm.label("PREFILL_FAIL")
+     asm.word(A.ldr_x(T1, 31, SLOT_LR))
+-    table_address(T0, T1)
+-    asm.label("REFILL_NEXT_EXIT")
+-    asm.b("EXIT_BRANCH")
++    asm.word(A.ldst_unscaled(T1, T1, -4, 2, load=True))
++    asm.word(A.ubfm(T1, T1, 62, 25))  # the place, in bytes
++    asm.b("REFILL_FAIL")
++
++    def place() -> None:
++        asm.word(A.ldr_x(4, 31, CROSS_EXTRA + rf + SLOT_LR))
++        asm.word(A.ldst_unscaled(4, 4, -4, 2, load=True))
++        asm.word(A.ubfm(4, 4, 62, 25))
++
++    asm.label("PREFILL_CROSS")
++    cross(place)
++    asm.cbz(T2, "PREFILL_FAIL")
++    emit_stack(asm, "PREFILL_STACK")
++    asm.word(A.ldr_x(T1, 31, SLOT_LR))
++    asm.word(A.ldst_unscaled(T0, T1, -4, 2, load=True))
++    asm.word(A.lsr_imm(T0, T0, 26))
++    asm.word(A.add_reg(T1, T1, T0, shift=0, amount=2))
++    asm.word(A.br(T1))
+ 
+     # An indirect branch: T0 = the guest target, the budget already charged.
++    # A target that was branched to before is in the executor's cache, with all
++    # that its library needs (the host empties the cache whenever a library or a
++    # page it could name changes). HB is free at a branch.
+     # The target is inside this library when it lies in the code span.
+     asm.label("IND")
++    asm.word(A.ldr_x(T1, 31, SLOT_BRANCHES))
++    asm.word(A.ubfx(T2, T0, 2, BRANCH_BITS))
++    asm.word(A.add_reg(T1, T1, T2, shift=0, amount=5))
++    asm.word(A.ldp_x(T2, HB, T1, 0))
++    asm.word(A.eor_reg(T2, T2, T0))
++    asm.cbz(T2, "IND_NEW", nz=True)
++    asm.word(A.ldp_x(T0, T2, T1, 16))
++    asm.word(A.stp_x(T0, T2, 31, SLOT_BIAS))
++    asm.word(A.br(HB))
++    asm.label("IND_LINK")
++    asm.word(A.ldr_x(T1, 31, SLOT_BRANCHES))
++    asm.word(A.ubfx(T2, 30, 2, BRANCH_BITS))
++    asm.word(A.add_reg(T1, T1, T2, shift=0, amount=5))
++    asm.word(A.ldp_x(T2, HB, T1, 0))
++    asm.word(A.eor_reg(T2, T2, 30))
++    asm.cbz(T2, "IND_LINK_NEW", nz=True)
++    asm.word(A.ldp_x(T0, T2, T1, 16))
++    asm.word(A.stp_x(T0, T2, 31, SLOT_BIAS))
++    asm.word(A.br(HB))
++    asm.label("IND_LINK_NEW")
++    asm.word(A.mov_reg(T0, 30))
++    asm.label("IND_NEW")
+     asm.word(A.ldr_x(T1, 31, SLOT_BIAS))
+     asm.word(A.add_reg(T1, T0, T1, sub=True))  # vaddr
+     base_pages = library.table_base >> 12
+@@ -2764,7 +3055,15 @@ def emit_exits(asm: A.Assembler, library: "Library") -> None:
+     # T0, the guest target, is the register the lookup needs most: it waits
+     # in the frame's link slot (free at an indirect branch).
+     asm.word(A.str_x(T0, 31, SLOT_LR))
+-    _entry_jump(asm, T1, T0, T2, none="IND_NOENTRY")
++    _entry_jump(asm, T1, T0, T2, none="IND_NOENTRY", go=False)
++    asm.word(A.ldr_x(T0, 31, SLOT_LR))
++    asm.word(A.ldr_x(T1, 31, SLOT_BRANCHES))
++    asm.word(A.ubfx(HB, T0, 2, BRANCH_BITS))
++    asm.word(A.add_reg(T1, T1, HB, shift=0, amount=5))
++    asm.word(A.stp_x(T0, T2, T1, 0))
++    asm.word(A.ldp_x(T0, HB, 31, SLOT_BIAS))
++    asm.word(A.stp_x(T0, HB, T1, 16))
++    asm.word(A.br(T2))
+     asm.label("IND_NOENTRY")
+     asm.word(A.ldr_x(T0, 31, SLOT_LR))
+     asm.b("EXIT_BRANCH_ABS")
+@@ -2791,47 +3090,6 @@ def emit_exits(asm: A.Assembler, library: "Library") -> None:
+     asm.word(A.br(T2))
+ 
+ 
+-def emit_refill_stubs(asm: A.Assembler, library: "Library") -> None:
+-    """The routines a cold miss stub enters, after the functions that name
+-    them: REFILL_<kind>_<bytes> with T0 = the address the probe formed (an
+-    access of more than one byte leaves the address of its last byte; the
+-    entry REFILL_<kind>_<bytes>F is for a probe that left the first) and
+-    T1 = the instruction's slot in this library's entry table. The thunk asks
+-    the host to fill the TLB entry; when that succeeds the instruction
+-    restarts from its entry (no state of the instruction was changed before
+-    the probe), and when it cannot, or the access crosses a page, the
+-    instruction steps. Only the routines a stub of this library enters
+-    exist."""
+-    for kind, access in (("LOAD", 0), ("STORE", 1)):
+-        for total in REFILL_TOTALS:
+-            chunks = {first: sorted(chunk for used_kind, used_total, chunk,
+-                                    used_first in library.refill_used
+-                                    if (used_kind, used_total, used_first) ==
+-                                    (kind, total, first))
+-                      for first in (False, True)}
+-            if not chunks[False] and not chunks[True]:
+-                continue
+-            if chunks[True]:
+-                # A probe that found no last-byte address (an access in one
+-                # aligned granule) leaves the address of the first byte; the
+-                # host is given the last, as every other probe leaves it.
+-                asm.label(f"REFILL_{kind}_{total}F")
+-                asm.word(A.add_imm(T0, T0, total - 1))
+-            asm.label(f"REFILL_{kind}_{total}")
+-            asm.word(A.movz(T2, access | (total << 8)))
+-            asm.b("REFILL")
+-            # A site names its slot in 16 bits; the thunk of a later 64 KiB
+-            # of the table supplies the rest.
+-            for first in (False, True):
+-                suffix = "F" if first else ""
+-                for chunk in chunks[first]:
+-                    if chunk == 0:
+-                        continue
+-                    asm.label(f"REFILL_{kind}_{total}{suffix}_{chunk}")
+-                    asm.word(A.movk(T1, chunk, 1))
+-                    asm.b(f"REFILL_{kind}_{total}{suffix}")
+-
+-
+ def emit_mops_thunks(asm: A.Assembler, library: "Library") -> None:
+     """One thunk per register combination of a MOPS epilogue in the library.
+ 
+@@ -2868,7 +3126,8 @@ def emit_mops_thunks(asm: A.Assembler, library: "Library") -> None:
+         copy = kind != "set"
+         has_source = copy or s != 31
+         name = library.mops_label(key)
+-        a, b, c, e = [r for r in range(9, 18) if r not in (d, n, s)][:4]
++        a, b, c, e = [r for r in range(9, 18)
++                      if r not in (d, n, s) and r not in VSLOT][:4]
+         done, ret, slow, slow2, fail = (name + "_done", name + "_ret",
+                                         name + "_slow", name + "_slow2",
+                                         name + "_fail")
+@@ -3395,6 +3654,9 @@ def main(argv: list[str] | None = None) -> int:
+                         "a register other than SP, those whose address has "
+                         "a tag and the changes between the two (a "
+                         "diagnostics build; not with --count-runs)")
++    parser.add_argument("--licences", type=pathlib.Path,
++                        help="the licences.json of an artifact with the same "
++                        "libraries")
+     parser.add_argument("--jobs", type=int, default=0,
+                         help="worker processes (default: about half the CPUs)")
+     arguments = parser.parse_args(argv)
+@@ -3448,11 +3710,17 @@ def main(argv: list[str] | None = None) -> int:
+     arguments.out.mkdir(parents=True, exist_ok=True)
+     # The notice of each library as the image states it: generated output
+     # beside the framework, never tracked.
+-    try:
+-        notices = licences.record(arguments.root, mounts, arguments.library)
+-    except licences.NoticeError as error:
+-        print(f"rewrite.py: {error}", file=sys.stderr)
+-        return 1
++    if arguments.licences is not None:
++        # ouncarium: the libraries were read from a running guest, which keeps
++        # the notices elsewhere; upstream's artifact has them.
++        notices = json.loads(arguments.licences.read_text())["libraries"]
++    else:
++        try:
++            notices = licences.record(arguments.root, mounts,
++                                      arguments.library)
++        except licences.NoticeError as error:
++            print(f"rewrite.py: {error}", file=sys.stderr)
++            return 1
+     (arguments.out / "licences.json").write_text(
+         json.dumps({"release_id": arguments.release_id, "libraries": notices},
+                    indent=2, sort_keys=True) + "\n")

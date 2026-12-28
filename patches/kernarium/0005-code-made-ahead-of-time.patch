@@ -1,0 +1,167 @@
+diff --git a/darwin/cpu/arm64/aot/aot_runtime.cpp b/darwin/cpu/arm64/aot/aot_runtime.cpp
+index 89948fe..958f575 100644
+--- a/darwin/cpu/arm64/aot/aot_runtime.cpp
++++ b/darwin/cpu/arm64/aot/aot_runtime.cpp
+@@ -1,8 +1,17 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "cpu/arm64/aot/aot_runtime.hpp"
++/* ouncarium: whether a unit may hold an instruction that this host does not have.
++ * A blob that tools/make-aot.py converted has none, and then there is no handler of
++ * SIGILL, which the console could not run. */
++#ifndef UML_AOT_CATCHES_ILLEGAL
++#define UML_AOT_CATCHES_ILLEGAL 1
++#endif
++
+ #include "cpu/arm64/aot/aot_active_entries.hpp"
+ #include "cpu/arm64/aot/aot_cross_access.hpp"
++#if UML_AOT_CATCHES_ILLEGAL
+ #include "cpu/arm64/aot/aot_displaced_disposition.hpp"
++#endif
+ #include "cpu/arm64/aot/aot_start_line.hpp"
+ 
+ #include "cpu/arm64/aot/shared_verdicts.hpp"
+@@ -27,7 +36,9 @@
+ #include <span>
+ #include <string_view>
+ #include <sys/mman.h>
++#if UML_AOT_CATCHES_ILLEGAL
+ #include <sys/ucontext.h>
++#endif
+ 
+ #if defined(__has_feature)
+ #if __has_feature(ptrauth_calls)
+@@ -56,9 +67,10 @@
+ #include <vector>
+ #endif
+ 
+-/* The framework's blob (aot_blob.S). */
+-extern "C" const std::uint8_t uml_aot_blob[];
+-extern "C" const std::uint8_t uml_aot_blob_end[];
++/* ouncarium: the blob is a file that the program loads (host/port/ahead_code.cpp).
++ * Nothing here runs before it is there. */
++extern "C" const std::uint8_t *uml_aot_blob;
++extern "C" const std::uint8_t *uml_aot_blob_end;
+ 
+ namespace uml::cpu::arm64::aot {
+ namespace {
+@@ -87,7 +99,11 @@ static_assert(page_state_ring % host_page_bytes == 0 &&
+  * A verdict names a physical-page record that is never reused, so an entry
+  * can outlive the address space that filed it and never be answered wrongly. */
+ VerdictTable g_verdicts;
++#if UML_AOT_CATCHES_ILLEGAL
+ constexpr char blob_magic[8] = {'U', 'M', 'L', 'A', 'O', 'T', '2', '0'};
++#else
++constexpr char blob_magic[8] = {'O', 'U', 'N', 'A', 'O', 'T', '2', '0'};
++#endif
+ constexpr char legacy_blob_magic[8] = {'U', 'M', 'L', 'A', 'O', 'T', '1', '9'};
+ /* The magic changes when an old runtime cannot safely use the new blob.
+  * For the current magic the runtime accepts its version or newer
+@@ -286,7 +302,7 @@ bool host_runs_blob(const std::uint8_t *blob, std::size_t size,
+ 		std::memcmp(blob, legacy_blob_magic, sizeof(legacy_blob_magic)) == 0;
+ 	const bool current = version >= minimum_blob_version &&
+ 		std::memcmp(blob, blob_magic, sizeof(blob_magic)) == 0 &&
+-		host.has(ArmFeature::sha512);
++		(!UML_AOT_CATCHES_ILLEGAL || host.has(ArmFeature::sha512));
+ 	return (legacy || current) && blob_layout_is_sound(blob, size);
+ }
+ 
+@@ -546,7 +562,9 @@ enum : int {
+ 	/* The host needs the handler and it could not be put in place: no entry. */
+ 	catch_refused = 4,
+ };
++#if UML_AOT_CATCHES_ILLEGAL
+ std::atomic<int> g_catch{catch_unset};
++#endif
+ void restart_catching() noexcept;
+ 
+ /* What Binder::find answered: an entry, or why it found none. */
+@@ -2770,6 +2788,7 @@ bool Binder::locate(unsigned long generation, std::uint64_t address,
+ 
+ namespace {
+ 
++#if UML_AOT_CATCHES_ILLEGAL
+ /* An illegal instruction the host takes in rewritten code.
+  *
+  * A host without FEAT_I8MM faults at an I8MM form a unit carries as its own
+@@ -3093,6 +3112,21 @@ void restart_catching() noexcept
+ 	return state;
+ }
+ 
++#else
++[[nodiscard]] void *code_pointer(const std::uint8_t *address) noexcept
++{
++	return const_cast<std::uint8_t *>(address);
++}
++
++void release_entrant_slot(const CrossTable &) noexcept
++{
++}
++
++void restart_catching() noexcept
++{
++}
++#endif
++
+ } // namespace
+ 
+ std::optional<EnterResult> enter(CpuState &cpu, ::uml::memory::Tlb &tlb,
+@@ -3111,6 +3145,7 @@ std::optional<EnterResult> enter(CpuState &cpu, ::uml::memory::Tlb &tlb,
+ 	 * does (the first entry of a boot decides that, and goes on). One that
+ 	 * does enters only with the handler in place and a slot for the entry;
+ 	 * where it has neither, the engine runs the code. */
++#if UML_AOT_CATCHES_ILLEGAL
+ 	Entrant *entrant = nullptr;
+ 	if (const int catching = g_catch.load(std::memory_order_acquire);
+ 	    catching != catch_off) [[unlikely]] {
+@@ -3125,6 +3160,8 @@ std::optional<EnterResult> enter(CpuState &cpu, ::uml::memory::Tlb &tlb,
+ 				return std::nullopt;
+ 		}
+ 	}
++#endif
++	++entries_on_this_thread;
+ 	UML_AOT_COUNT(enters, 1);
+ 	UML_AOT_SAMPLE_STACK();
+ #if UML_AOT_DIAGNOSTICS
+@@ -3146,10 +3183,12 @@ std::optional<EnterResult> enter(CpuState &cpu, ::uml::memory::Tlb &tlb,
+ 	auto result = function(&cpu, &tlb, hit.bias, hit.native, budget,
+ 		&table, hit.pages);
+ 	std::atomic_signal_fence(std::memory_order_acq_rel);
++#if UML_AOT_CATCHES_ILLEGAL
+ 	/* The handler left through the unit's exit for an engine step. */
+ 	if (entrant != nullptr && EntrantTable<entrant_bits>::give_back(*entrant) &&
+ 	    result.reason == Reason::step) [[unlikely]]
+ 		result.reason = Reason::illegal;
++#endif
+ #if UML_AOT_DIAGNOSTICS
+ 	if (timed) {
+ 		const auto spent =
+diff --git a/darwin/cpu/arm64/aot/aot_runtime.hpp b/darwin/cpu/arm64/aot/aot_runtime.hpp
+index 7ab75d7..74903dd 100644
+--- a/darwin/cpu/arm64/aot/aot_runtime.hpp
++++ b/darwin/cpu/arm64/aot/aot_runtime.hpp
+@@ -195,6 +195,10 @@ void note_run_start() noexcept;
+ [[nodiscard]] std::uint64_t step_begin() noexcept;
+ void step_end(std::uint64_t began) noexcept;
+ 
++/* ouncarium: how many entries this thread has made, so that a caller of
++ * run_aot_block() can tell what ran. */
++inline constinit thread_local std::uint64_t entries_on_this_thread = 0;
++
+ /* Why AOT code returned; the first four numbers are the generator's. */
+ enum class Reason : std::uint64_t {
+ 	budget = 0,
+diff --git a/darwin/cpu/arm64/jit/jit_cache_geometry.cpp b/darwin/cpu/arm64/jit/jit_cache_geometry.cpp
+index ef8d6a9..ab1b946 100644
+--- a/darwin/cpu/arm64/jit/jit_cache_geometry.cpp
++++ b/darwin/cpu/arm64/jit/jit_cache_geometry.cpp
+@@ -481,7 +481,9 @@ namespace {
+ std::size_t jit_cache_aot_charge(std::size_t total_bytes, unsigned executors,
+ 	std::size_t per_executor_bytes) noexcept
+ {
+-#if UML_AOT
++	/* ouncarium: only the interpreter enters rewritten code
++	 * (host/port/tiered_engine.cpp), so none of it is the JIT's to pay. */
++#if UML_AOT && !defined(UML_AOT_GADGETS_ONLY)
+ 	if (executors == 0 || executors > maximum_jit_cache_executors)
+ 		return 0;
+ 	const auto footprint = ::uml::cpu::arm64::aot::footprint();

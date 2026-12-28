@@ -1,0 +1,27 @@
+drm/virtio: do not wait for the host's answer to a new resource
+
+Upstream does not. A fenced creation is answered when all work before it is done, so every new
+buffer waited for everybody's drawing. It was 0.6 to 0.7 s of an app's opening on the Mac.
+
+--- a/drivers/gpu/drm/virtio/virtgpu_object.c
++++ b/drivers/gpu/drm/virtio/virtgpu_object.c
+@@ -311,14 +311,12 @@
+ 		if (ret)
+ 			goto err_refused;
+ 		/*
+-		 * Wait before the attach-backing, so a refused resource gets no
+-		 * command the host would answer with an error.
++		 * No wait for the host's answer, as upstream has none.  The
++		 * answer of a fenced command comes when all work before it is
++		 * done, so each new buffer waited for everybody's drawing: an
++		 * app that opened stood still for most of a second.  The host
++		 * takes commands in order, so what uses the resource finds it.
+ 		 */
+-		if (fence) {
+-			ret = virtio_gpu_object_wait_created(vgdev, bo);
+-			if (ret)
+-				goto err_refused;
+-		}
+ 		virtio_gpu_object_attach(vgdev, bo, ents, nents);
+ 	}
+ 

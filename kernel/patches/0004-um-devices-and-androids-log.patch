@@ -1,0 +1,42 @@
+um: devices and Android's log from the program around the kernel
+
+os-Ounce/virtio.c has virtio devices that the program provides; drivers for them
+want DMA and I/O memory to exist. os-Ounce/logcat.c shows what programs send to
+Android's log on the kernel's console, for which it sees the datagrams on their
+way.
+---
+--- a/arch/um/Kconfig
++++ b/arch/um/Kconfig
+@@ -50,6 +50,9 @@ config UML
+ config UML_HOST_OUNCE
+ 	def_bool $(success,test "$(UML_HOST_OS)" = Ounce)
+ 	select LINEAR_VMALLOC
++	select VIRTIO
++	select UML_DMA_EMULATION
++	select UML_IOMEM_EMULATION
+ 
+ config MMU
+ 	bool
+--- a/net/unix/af_unix.c
++++ b/net/unix/af_unix.c
+@@ -111,6 +111,9 @@
+ #include <uapi/linux/termios.h>
+ 
+ #include "af_unix.h"
++#ifdef UML_HOST_OUNCE
++#include "../../arch/um/os-Ounce/logcat.h"
++#endif
+ 
+ static atomic_long_t unix_nr_socks;
+ static struct hlist_head bsd_socket_buckets[UNIX_HASH_SIZE / 2];
+@@ -2214,6 +2217,10 @@ static int unix_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
+ 	if (err)
+ 		goto out_sock_put;
+ 
++#ifdef UML_HOST_OUNCE
++	if (ounce_logcat_level)
++		ounce_logcat_show(other, skb);
++#endif
+ restart:
+ 	sk_locked = 0;
+ 	unix_state_lock(other);

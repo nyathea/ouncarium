@@ -1,0 +1,27 @@
+um: an area of RAM that the graphics card can borrow
+
+See arch/um/os-Ounce/lend.c. The area has to be known before the page allocator gets its memory.
+
+--- a/arch/um/kernel/um_arch.c
++++ b/arch/um/kernel/um_arch.c
+@@ -677,6 +677,10 @@
+ {
+ 	return 0;
+ }
++
++#ifdef UML_HOST_OUNCE
++void ounce_lend_reserve(void);
++#endif
+ 
+ void __init setup_arch(char **cmdline_p)
+ {
+@@ -686,6 +690,9 @@
+ 	setup_physmem(uml_physmem, uml_reserved, physmem_size);
+ 	uml_dtb_init();
+ 	read_initrd();
++#ifdef UML_HOST_OUNCE
++	ounce_lend_reserve();
++#endif
+ 
+ 	paging_init();
+ 	strscpy(boot_command_line, command_line, COMMAND_LINE_SIZE);

@@ -1,0 +1,249 @@
+um: give the disk driver a host thread, and whole requests
+
+On an SD card every call costs far more than the bytes of a page, and takes
+milliseconds in which a guest CPU should run something else. A request goes to
+a thread of the host's (os-Ounce/disk.c) as one list of pieces, and an interrupt
+ends the wait for it.
+
+Also keep the kernel's code in a segment of its own whatever its size is.
+---
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -9,7 +9,10 @@
+ vector-objs := vector_kern.o vector_user.o vector_transports.o
+ mconsole-objs := mconsole_kern.o mconsole_user.o
+ hostaudio-objs := hostaudio_kern.o
+-ubd-objs := ubd_kern.o ubd_user.o
++ubd-objs := ubd_kern.o
++ifneq ($(UML_HOST_OS),Ounce)
++ubd-objs += ubd_user.o
++endif
+ port-objs := port_kern.o port_user.o
+ harddog-objs := harddog_kern.o
+ harddog-builtin-$(CONFIG_UML_WATCHDOG) := harddog_user.o harddog_user_exp.o
+--- a/arch/um/drivers/ubd_kern.c
++++ b/arch/um/drivers/ubd_kern.c
+@@ -43,10 +43,17 @@
+ #include <irq_kern.h>
+ #include "ubd.h"
+ #include <os.h>
++#ifdef UML_HOST_OUNCE
++#include "../os-Ounce/ounce_disk.h"
++#endif
+ #include "cow.h"
+ 
+ /* Max data request size is determined by the sector mask - 32K. */
+ #define UBD_MAX_REQUEST (8 * sizeof(long))
++#ifdef UML_HOST_OUNCE
++/* A piece is a page at most, so this is 512K. */
++#define OUNCE_MAX_PIECES 128
++#endif
+ /* Direct images can batch one large host hole punch per discard request. */
+ #define UBD_MAX_DIRECT_DISCARD_SECTORS \
+ 	(128U * 1024U * 1024U >> SECTOR_SHIFT)
+@@ -82,6 +89,10 @@
+ };
+ 
+ static void do_io(struct io_thread_req *req, struct io_desc *desc);
++#ifdef UML_HOST_OUNCE
++static int map_error(int error_code);
++static int ounce_disk_init(void);
++#endif
+ 
+ 
+ static struct io_thread_req * (*irq_req_buffer)[];
+@@ -90,7 +101,7 @@
+ 
+ static struct io_thread_req * (*io_req_buffer)[];
+ static struct io_thread_req *io_remainder;
+-static int io_remainder_size;
++static int __maybe_unused io_remainder_size;
+ 
+ 
+ 
+@@ -474,7 +485,7 @@
+ #endif
+ }
+ 
+-static irqreturn_t ubd_intr(int irq, void *dev)
++static irqreturn_t __maybe_unused ubd_intr(int irq, void *dev)
+ {
+ 	int len, i;
+ 
+@@ -526,6 +537,9 @@
+ 		destroy_workqueue(darwin_ubd_wq);
+ 		darwin_ubd_wq = NULL;
+ 	}
++#ifdef UML_HOST_OUNCE
++	ounce_disk_stop();
++#endif
+ }
+ #endif
+ 
+@@ -907,6 +921,13 @@
+ 
+ 	if (ubd_dev->cow.file)
+ 		lim.max_hw_sectors = 8 * sizeof(long);
++#ifdef UML_HOST_OUNCE
++	else {
++		lim.max_segments = OUNCE_MAX_PIECES;
++		lim.max_hw_sectors = OUNCE_MAX_PIECES * PAGE_SIZE >> SECTOR_SHIFT;
++		lim.io_opt = OUNCE_MAX_PIECES * PAGE_SIZE;
++	}
++#endif
+ 	if (!ubd_dev->no_trim) {
+ 		lim.max_hw_discard_sectors = ubd_dev->cow.file
+ 			? UBD_MAX_REQUEST : UBD_MAX_DIRECT_DISCARD_SECTORS;
+@@ -1175,7 +1196,7 @@
+ 
+ static int __init ubd_driver_init(void)
+ {
+-	int err;
++	int __maybe_unused err;
+ 
+ #ifdef UML_HOST_DARWIN
+ 	/*
+@@ -1187,8 +1208,12 @@
+ 						WQ_MEM_RECLAIM);
+ 	if (!darwin_ubd_wq)
+ 		return -ENOMEM;
++#ifdef UML_HOST_OUNCE
++	return ounce_disk_init();
++#endif
+ 	return 0;
+ #endif
++#ifndef UML_HOST_OUNCE
+ 
+ 	/* Set by CONFIG_BLK_DEV_UBD_SYNC or ubd=sync.*/
+ 	if(global_openflags.s){
+@@ -1208,6 +1233,7 @@
+ 	if(err < 0)
+ 		printk(KERN_ERR "um_request_irq failed - errno = %d\n", -err);
+ 	return 0;
++#endif
+ }
+ 
+ device_initcall(ubd_driver_init);
+@@ -1383,8 +1409,79 @@
+ 		pr_info("%s: host storage has room again after %u ms; I/O resumed\n",
+ 			io_req->req->q->disk->disk_name,
+ 			jiffies_to_msecs(jiffies - since));
++}
++
++#ifdef UML_HOST_OUNCE
++/*
++ * The host's thread does the work (os-Ounce/disk.c) and gets a request whole:
++ * a call of the SD card's costs far more than the bytes of a page. The
++ * workqueue is ordered, so there is one request at a time.
++ */
++static struct ounce_disk_piece ounce_pieces[OUNCE_MAX_PIECES];
++static DECLARE_COMPLETION(ounce_disk_completion);
++
++static irqreturn_t ounce_disk_interrupt(int irq, void *data)
++{
++	int fd = (int)(long)data;
++	char bytes[16];
++
++	while (os_read_file(fd, bytes, sizeof(bytes)) > 0)
++		;
++	complete(&ounce_disk_completion);
++	return IRQ_HANDLED;
++}
++
++static int ounce_disk_init(void)
++{
++	int fd = ounce_disk_start();
++	int irq;
++
++	if (fd < 0)
++		return fd;
++	irq = um_request_irq(UBD_IRQ, fd, IRQ_READ, ounce_disk_interrupt, 0,
++			     "ubd", (void *)(long)fd);
++	return irq < 0 ? irq : 0;
+ }
+ 
++static void ounce_ubd_request(struct ubd *dev, struct io_thread_req *io_req,
++			      struct request *req)
++{
++	struct ounce_disk_request disk = {
++		.operation = req_op(req) == REQ_OP_FLUSH ? OUNCE_DISK_SYNC :
++			req_op(req) == REQ_OP_WRITE ? OUNCE_DISK_WRITE :
++			OUNCE_DISK_READ,
++		.fd = dev->fd,
++		.offset = io_req->offset,
++		.pieces = ounce_pieces,
++	};
++	struct req_iterator iter;
++	struct bio_vec bvec;
++	unsigned int length = 0;
++
++	if (disk.operation != OUNCE_DISK_SYNC)
++		rq_for_each_segment(bvec, req, iter) {
++			if (WARN_ON_ONCE(disk.count == OUNCE_MAX_PIECES)) {
++				io_req->error = BLK_STS_IOERR;
++				return;
++			}
++			ounce_pieces[disk.count].memory = bvec_virt(&bvec);
++			ounce_pieces[disk.count++].length = bvec.bv_len;
++			length += bvec.bv_len;
++		}
++	reinit_completion(&ounce_disk_completion);
++	ounce_disk_submit(&disk);
++	/* An interrupt can be the last request's, and none may come any more
++	 * while the machine goes down. */
++	while (!ounce_disk_done(&disk))
++		wait_for_completion_timeout(&ounce_disk_completion, HZ / 10);
++	if (disk.operation == OUNCE_DISK_READ)
++		rq_for_each_segment(bvec, req, iter)
++			flush_dcache_page(bvec.bv_page);
++	io_req->error = disk.result < 0 ? map_error(-disk.result) :
++		disk.result != length ? BLK_STS_IOERR : BLK_STS_OK;
++}
++#endif
++
+ static void darwin_ubd_work(struct work_struct *work)
+ {
+ 	struct io_thread_req *io_req =
+@@ -1395,6 +1492,13 @@
+ 	struct req_iterator iter;
+ 	struct bio_vec bvec;
+ 
++#ifdef UML_HOST_OUNCE
++	if (io_req->direct && (req_op(req) == REQ_OP_FLUSH ||
++	    req_op(req) == REQ_OP_READ || req_op(req) == REQ_OP_WRITE)) {
++		ounce_ubd_request(dev, io_req, req);
++		goto out;
++	}
++#endif
+ 	switch (req_op(req)) {
+ 	case REQ_OP_FLUSH:
+ 		darwin_ubd_run(dev, io_req, NULL, 0, 0);
+@@ -1779,6 +1883,7 @@
+ 	req->error = update_bitmap(req, desc);
+ }
+ 
++#ifndef UML_HOST_OUNCE
+ /* Changed in start_io_thread, which is serialized by being called only
+  * from ubd_init, which is an initcall.
+  */
+@@ -1835,3 +1940,4 @@
+ 
+ 	return NULL;
+ }
++#endif
+--- a/arch/um/kernel/dyn.lds.S
++++ b/arch/um/kernel/dyn.lds.S
+@@ -100,7 +100,12 @@
+     /* .gnu.warning sections are handled specially by elf32.em.  */
+     *(.gnu.warning)
+ 
+-    . = ALIGN(PAGE_SIZE);
++  #ifdef UML_HOST_OUNCE
++  /* The linker's page: what follows is writable and must be a segment of its
++   * own, because no page here is writable and executable. */
++  . = ALIGN(0x10000);
++#endif
++  . = ALIGN(PAGE_SIZE);
+   } =0x90909090
+   . = ALIGN(PAGE_SIZE);
+   .syscall_stub : {

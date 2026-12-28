@@ -1,0 +1,37 @@
+diff --git a/darwin/cpu/arm64/gadgets/executor.cpp b/darwin/cpu/arm64/gadgets/executor.cpp
+index 32cfa6d3b..3d9d840ee 100644
+--- a/darwin/cpu/arm64/gadgets/executor.cpp
++++ b/darwin/cpu/arm64/gadgets/executor.cpp
+@@ -3237,6 +3237,7 @@ bool GadgetExecutor::begin_execution(unsigned long generation,
+ 				     std::uint64_t guest_pc)
+ {
+ 	preempted_ = false;
++	memory_prepared_ = false;
+ 	/* Two loads decide: whether the MMU destroyed a generation since this
+ 	 * executor last looked, and whether another executor closed a space it
+ 	 * holds. */
+@@ -3507,7 +3508,10 @@ GadgetExecutor::run_block_body(
+ 		tlb_.prepare(generation, sequences.mapping_changes);
+ 		mapping_generation_ = generation;
+ 		mapping_changes_ = sequences.mapping_changes;
++	} else if (!memory_prepared_) {
++		memory.prepare(generation, sequences.mapping_changes);
+ 	}
++	memory_prepared_ = true;
+ 	tlb_.tagged_addresses = cpu.tbi_enabled;
+ 	if (cpu.svcr != 0U) [[unlikely]]
+ 		return run_sme_block(cpu, memory, generation,
+diff --git a/darwin/cpu/arm64/gadgets/executor.hpp b/darwin/cpu/arm64/gadgets/executor.hpp
+index 3efa88883..7633d8cc7 100644
+--- a/darwin/cpu/arm64/gadgets/executor.hpp
++++ b/darwin/cpu/arm64/gadgets/executor.hpp
+@@ -233,6 +233,9 @@ private:
+ 	const std::uint64_t *code_sequence_{&arm64::no_code_changes};
+ 	bool preempted_{};
+ 	bool single_step_{};
++	/* Whether this run has set the guest memory object up. The object is the
++	 * caller's, and another executor may have used it since the last run. */
++	bool memory_prepared_{};
+ 	std::uint32_t floating_point_syndrome_{};
+ 	BuildOptions build_options_;
+ 	GadgetCacheDiagnostics cache_diagnostics_{};

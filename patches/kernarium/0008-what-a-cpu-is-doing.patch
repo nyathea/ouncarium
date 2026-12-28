@@ -1,0 +1,143 @@
+The engine says what it is doing (host/port/marks.hpp), for the profile of the console.
+
+diff -ru a/darwin/cpu/arm64/aot/aot_runtime.cpp b/darwin/cpu/arm64/aot/aot_runtime.cpp
+--- a/darwin/cpu/arm64/aot/aot_runtime.cpp	2026-12-28 02:11:52
++++ b/darwin/cpu/arm64/aot/aot_runtime.cpp	2026-12-28 02:15:19
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "cpu/arm64/aot/aot_runtime.hpp"
++#include "host/port/marks.hpp"
+ /* ouncarium: whether a unit may hold an instruction that this host does not have.
+  * A blob that tools/make-aot.py converted has none, and then there is no handler of
+  * SIGILL, which the console could not run. */
+@@ -1374,6 +1375,7 @@
+ 	std::uint64_t code) noexcept
+ {
+ 	UML_AOT_COUNT(refills, 1);
++	const ouncarium::Now now{ouncarium::Doing::refilling};
+ 	UML_AOT_SAMPLE_STACK();
+ 	auto &tlb = *static_cast<::uml::memory::Tlb *>(tlb_pointer);
+ 	const auto kind = (code & 0xff) == 1 ? ::uml::memory::Access::write :
+@@ -2582,6 +2584,7 @@
+ 	void *, unsigned long generation, std::uint64_t code_changes,
+ 	std::uint64_t page_va) noexcept
+ {
++	const ouncarium::Now now{ouncarium::Doing::binding};
+ 	const auto &dir = directory();
+ 	alignas(8) std::array<std::byte, page_size> page;
+ 	if (!memory.fetch(page_va, page))
+@@ -2620,6 +2623,7 @@
+ {
+ 	if (!directory().valid || (pc & 3U) != 0 || tables_ == nullptr)
+ 		return {};
++	const ouncarium::Now now{ouncarium::Doing::finding};
+ 	++ticks_;
+ 	UML_AOT_COUNT(page_lookups, 1);
+ #if UML_AOT_DIAGNOSTICS
+diff -ru a/darwin/cpu/arm64/gadgets/executor.cpp b/darwin/cpu/arm64/gadgets/executor.cpp
+--- a/darwin/cpu/arm64/gadgets/executor.cpp	2026-12-28 02:11:52
++++ b/darwin/cpu/arm64/gadgets/executor.cpp	2026-12-28 02:15:19
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "executor.hpp"
++#include "host/port/marks.hpp"
+ #if UML_AOT
+ #include "cpu/arm64/aot/aot_entry_loop.hpp"
+ #include "cpu/arm64/aot/aot_runtime.hpp"
+@@ -3413,6 +3414,7 @@
+ BuildResult GadgetExecutor::translate(
+ 	std::uint64_t pc, std::span<const std::uint32_t> window)
+ {
++	const ouncarium::Now now{ouncarium::Doing::building};
+ 	assert(compact_tag_key(pc) != unmatchable_tag);
+ 	const auto decoded = arm64::gadgets::Builder{}.build(
+ 		pc, window,
+@@ -3698,6 +3700,7 @@
+ 			arm64::CpuState &cpu, const arm64::aot::Hit &hit,
+ 			std::uint64_t budget, const arm64::aot::CrossTable &cross) const
+ 		{
++			const ouncarium::Now now{ouncarium::Doing::ahead};
+ 			return arm64::aot::enter(cpu, executor.tlb_, hit, budget, cross);
+ 		}
+ 		/* The engine runs the one instruction the rewritten code left
+diff -ru a/darwin/cpu/arm64/gadgets/program_execution.cpp b/darwin/cpu/arm64/gadgets/program_execution.cpp
+--- a/darwin/cpu/arm64/gadgets/program_execution.cpp	2026-12-28 02:11:52
++++ b/darwin/cpu/arm64/gadgets/program_execution.cpp	2026-12-28 02:15:19
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "gadget_entry.hpp"
++#include "host/port/marks.hpp"
+ #include "program.hpp"
+ #include "sme_layout.h"
+ 
+@@ -80,6 +81,7 @@
+ 	if (program.accesses_fp_state())
+ 		cpu.access_fp_state();
+ 	const bool marked = mark_exclusive_reentry(cpu);
++	const ouncarium::Now now{ouncarium::Doing::interpreting};
+ 	const auto result =
+ 		uml_arm64_gadget_enter(program.words().data(), &cpu, &tlb,
+ 			program.instruction_count()
+diff -ru a/darwin/cpu/arm64/jit/jit_executor_v2.cpp b/darwin/cpu/arm64/jit/jit_executor_v2.cpp
+--- a/darwin/cpu/arm64/jit/jit_executor_v2.cpp	2026-12-28 02:11:52
++++ b/darwin/cpu/arm64/jit/jit_executor_v2.cpp	2026-12-28 02:15:19
+@@ -7,6 +7,7 @@
+ // the units are linked to each other by v2's own table (v2/v2_links.hpp).
+ 
+ #include "jit_exclusive_run.hpp"
++#include "host/port/marks.hpp"
+ #include "jit_executor_internal.hpp"
+ #include "jit_semantic_memory.hpp"
+ #include "jit_semantic_reservation.hpp"
+@@ -178,6 +179,7 @@
+     , V2RequestParts *parts, V2RequestWork *work
+ #endif
+     ) {
++  const ouncarium::Now now{ouncarium::Doing::translating};
+ #if UML_JIT_MEASUREMENT
+   JitRequestClock clock;
+   if (parts != nullptr)
+@@ -430,6 +432,7 @@
+   auto &links = *v2_context_->links;
+   if (link_context_ == nullptr)
+     return;
++  const ouncarium::Now now{ouncarium::Doing::links};
+   v2_forget_displaced_contexts();
+   const auto index =
+       static_cast<unsigned>(link_context_ - link_contexts_.data());
+diff -ru a/darwin/cpu/arm64/jit/v2/v2_runtime.cpp b/darwin/cpu/arm64/jit/v2/v2_runtime.cpp
+--- a/darwin/cpu/arm64/jit/v2/v2_runtime.cpp	2026-12-28 02:11:52
++++ b/darwin/cpu/arm64/jit/v2/v2_runtime.cpp	2026-12-28 02:15:19
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "cpu/arm64/jit/v2/v2_runtime.hpp"
++#include "host/port/marks.hpp"
+ 
+ #include "cpu/arm64/jit/v2/v2_links.hpp"
+ 
+@@ -471,6 +472,7 @@
+ std::uint64_t enter(::uml::cpu::arm64::CpuState& cpu, ::uml::memory::Tlb& tlb,
+     RuntimeContext& context, const void* code, std::size_t length, bool step,
+     bool tracked) noexcept {
++    const ouncarium::Now now{ouncarium::Doing::translated};
+     if (!step) {
+         const auto budget = tracked ? tracked_dispatch_budget : dispatch_budget;
+         return uml_arm64_jit_v2_enter(&cpu, &tlb, code, budget, budget, &context);
+diff -ru a/darwin/memory/mmu/address_space.cpp b/darwin/memory/mmu/address_space.cpp
+--- a/darwin/memory/mmu/address_space.cpp	2026-12-28 02:11:52
++++ b/darwin/memory/mmu/address_space.cpp	2026-12-28 02:15:19
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "uml_darwin_static_mmu.h"
++#include "host/port/marks.hpp"
+ #include "uml_darwin_guest.h"
+ #include "../domain_contract.hpp"
+ #include "../guest_copy.hpp"
+@@ -3716,6 +3717,7 @@
+ 
+ extern "C" int darwin_uml_static_vm_batch_end(void)
+ {
++	const ouncarium::Now now{ouncarium::Doing::mapping};
+ 	return with_address_space([](auto &space) { return space.end_batch(); });
+ }
+ 

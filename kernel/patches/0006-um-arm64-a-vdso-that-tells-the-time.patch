@@ -1,0 +1,287 @@
+Subject: um: arm64: a vDSO that tells the time itself
+
+clock_gettime() is 40% of Android's system calls, and each leaves the engine. Where the
+host's clock is the counter that a guest reads as CNTVCT_EL0, the vDSO reads it, with what
+the timekeeper puts on a page in front of the image. Anything else stays a system call.
+
+diff -ruN a/arch/arm64/um/vdso/data.h b/arch/arm64/um/vdso/data.h
+--- a/arch/arm64/um/vdso/data.h	1969-12-31 18:00:00
++++ b/arch/arm64/um/vdso/data.h	2026-12-27 23:27:13
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * What the vDSO reads the time from: a page in front of the image, which the
++ * kernel writes whenever it changes its timekeeping (vma.c).
++ */
++#ifndef __UM_ARM64_VDSO_DATA_H
++#define __UM_ARM64_VDSO_DATA_H
++
++#define UML_VDSO_SEQUENCE	0	/* odd while the rest changes */
++#define UML_VDSO_USABLE		4
++#define UML_VDSO_FREQUENCY	8	/* of CNTVCT_EL0; then cycle_last */
++#define UML_VDSO_MULT		24	/* then the shift */
++#define UML_VDSO_CLOCKS		32	/* by clock id: seconds, shifted ns */
++#define UML_VDSO_CLOCK_COUNT	8
++/* One cycle of the clock source is 1 << this many nanoseconds. */
++#define UML_VDSO_CYCLE_SHIFT	8
++
++#ifndef __ASSEMBLY__
++#include <linux/types.h>
++
++struct uml_vdso_data {
++	u32 sequence;
++	u32 usable;
++	u64 frequency;
++	u64 cycle_last;
++	u32 mult;
++	u32 shift;
++	struct {
++		u64 seconds;
++		u64 shifted_ns;
++	} clocks[UML_VDSO_CLOCK_COUNT];
++};
++#endif
++
++#endif
+diff -ruN a/arch/arm64/um/vdso/syscalls.S b/arch/arm64/um/vdso/syscalls.S
+--- a/arch/arm64/um/vdso/syscalls.S	2026-12-27 23:25:31
++++ b/arch/arm64/um/vdso/syscalls.S	2026-12-27 23:27:13
+@@ -3,8 +3,8 @@
+  * The entries of an arm64 UML guest's vDSO.  Each is the plain system call
+  * and returns its result as the call does, a negative errno included, which
+  * is how arm64 Linux's own vDSO returns the call's failure to glibc and
+- * bionic.  The guest has no counter a user program may read, so none reads
+- * the time itself.
++ * bionic.  clock_gettime tells the common clocks itself where the host's clock
++ * is the counter that the guest reads as CNTVCT_EL0.
+  *
+  * Each entry carries call frame information, so an unwinder that stops in it
+  * (a signal handler's backtrace, a profiler's sample, a debugger) finds the
+@@ -12,6 +12,7 @@
+  */
+ 
+ #include <asm/unistd.h>
++#include "data.h"
+ 
+ 	.text
+ 
+@@ -28,6 +29,60 @@
+ 	.size	\name, . - \name
+ 	.endm
+ 
+-	vdso_entry __kernel_clock_gettime, __NR_clock_gettime
++	/* CLOCK_REALTIME, CLOCK_MONOTONIC and CLOCK_BOOTTIME: 0, 1 and 7. */
++	.globl	__kernel_clock_gettime
++	.type	__kernel_clock_gettime, %function
++	.p2align 4
++__kernel_clock_gettime:
++	.cfi_startproc
++	cmp	w0, #7
++	b.hi	3f
++	mov	w9, #0x83
++	lsr	w9, w9, w0
++	tbz	w9, #0, 3f
++	adr	x10, uml_vdso_data
++	add	x9, x10, w0, uxtw #4
++	/* A writer is at work: it knows the time. */
++1:	ldr	w11, [x10, #UML_VDSO_SEQUENCE]
++	tbnz	w11, #0, 3f
++	dmb	ishld
++	ldr	w12, [x10, #UML_VDSO_USABLE]
++	cbz	w12, 3f
++	ldp	x13, x14, [x10, #UML_VDSO_FREQUENCY]
++	ldp	w15, w16, [x10, #UML_VDSO_MULT]
++	ldp	x2, x3, [x9, #UML_VDSO_CLOCKS]
++	mrs	x4, cntvct_el0
++	dmb	ishld
++	ldr	w5, [x10, #UML_VDSO_SEQUENCE]
++	cmp	w5, w11
++	b.ne	1b
++	/* To nanoseconds, to the last digit as the host's os_nsecs() does it. */
++	mov	w8, #(1000000000 & 0xffff)
++	movk	w8, #(1000000000 >> 16), lsl #16
++	udiv	x6, x4, x13
++	msub	x7, x6, x13, x4
++	mul	x7, x7, x8
++	udiv	x7, x7, x13
++	madd	x6, x6, x8, x7
++	lsr	x6, x6, #UML_VDSO_CYCLE_SHIFT
++	/* The counter may have been read just before the last change. */
++	subs	x6, x6, x14
++	csel	x6, x6, xzr, hs
++	madd	x6, x6, x15, x3
++	lsr	x6, x6, x16
++	cmp	x6, x8
++	b.lo	2f
++	udiv	x7, x6, x8
++	msub	x6, x7, x8, x6
++	add	x2, x2, x7
++2:	stp	x2, x6, [x1]
++	mov	w0, #0
++	ret
++3:	mov	x8, #__NR_clock_gettime
++	svc	#0
++	ret
++	.cfi_endproc
++	.size	__kernel_clock_gettime, . - __kernel_clock_gettime
++
+ 	vdso_entry __kernel_gettimeofday, __NR_gettimeofday
+ 	vdso_entry __kernel_clock_getres, __NR_clock_getres
+diff -ruN a/arch/arm64/um/vdso/vdso.lds.S b/arch/arm64/um/vdso/vdso.lds.S
+--- a/arch/arm64/um/vdso/vdso.lds.S	2026-12-27 23:25:31
++++ b/arch/arm64/um/vdso/vdso.lds.S	2026-12-27 23:27:13
+@@ -12,6 +12,8 @@
+ 
+ SECTIONS
+ {
++	/* The page in front of the image (vma.c). */
++	PROVIDE_HIDDEN(uml_vdso_data = . - 0x1000);
+ 	. = SIZEOF_HEADERS;
+ 
+ 	.hash		: { *(.hash) }			:text
+diff -ruN a/arch/arm64/um/vdso/vma.c b/arch/arm64/um/vdso/vma.c
+--- a/arch/arm64/um/vdso/vma.c	2026-12-27 23:25:31
++++ b/arch/arm64/um/vdso/vma.c	2026-12-27 23:27:13
+@@ -3,8 +3,8 @@
+  * Map the vDSO into an arm64 UML guest task.
+  *
+  * The image is the ELF object that this directory builds: the system calls
+- * that tell the time, each a plain system call.  Every task gets the same
+- * read-only pages, mapped where the task's address space has room, as native
++ * that tell the time, and the time itself for the common clocks.  Every task
++ * gets the same read-only pages, the kernel's data page in front of them, mapped where the task's address space has room, as native
+  * arm64 does, and finds them through AT_SYSINFO_EHDR.
+  */
+ 
+@@ -13,11 +13,20 @@
+ #include <linux/init.h>
+ #include <linux/mm.h>
+ #include <linux/printk.h>
++#include <linux/pvclock_gtod.h>
+ #include <linux/sched.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
++#include <linux/time_namespace.h>
++#include <linux/timekeeper_internal.h>
++#include <linux/nsproxy.h>
+ #include <asm/elf.h>
++#include <linux/time-internal.h>
++#include "data.h"
+ 
++/* os-Ounce/time.c: the rate of the counter that os_nsecs() is, or 0. */
++unsigned long long os_counter_frequency(void);
++
+ extern char uml_arm64_vdso_start[], uml_arm64_vdso_end[];
+ 
+ static unsigned long vdso_pages __ro_after_init;
+@@ -34,6 +43,81 @@
+ 	.mremap	= vdso_mremap,
+ };
+ 
++static struct uml_vdso_data *vdso_data __ro_after_init;
++
++static struct vm_special_mapping data_mapping __ro_after_init = {
++	.name	= "[vvar]",
++};
++
++/* Another time namespace has other times: its tasks ask the kernel. */
++static struct vm_special_mapping no_data_mapping __ro_after_init = {
++	.name	= "[vvar]",
++};
++
++static void set_clock(int clock, const struct timekeeper *tk, u64 seconds,
++		      u64 shifted)
++{
++	const u64 second = (u64)NSEC_PER_SEC << tk->tkr_mono.shift;
++
++	while (shifted >= second) {
++		shifted -= second;
++		seconds++;
++	}
++	vdso_data->clocks[clock].seconds = seconds;
++	vdso_data->clocks[clock].shifted_ns = shifted;
++}
++
++/* Called with the timekeeper locked, wherever native Linux updates its vDSO. */
++static int timekeeping_changed(struct notifier_block *block,
++			       unsigned long was_set, void *timekeeper)
++{
++	const struct timekeeper *tk = timekeeper;
++	const u32 shift = tk->tkr_mono.shift;
++	const u64 mono_ns = tk->tkr_mono.xtime_nsec +
++		((u64)tk->wall_to_monotonic.tv_nsec << shift);
++	const u64 mono_seconds = tk->xtime_sec + tk->wall_to_monotonic.tv_sec;
++	const struct timespec64 boot = ktime_to_timespec64(tk->offs_boot);
++
++	WRITE_ONCE(vdso_data->sequence, vdso_data->sequence + 1);
++	smp_wmb();
++	vdso_data->cycle_last = tk->tkr_mono.cycle_last;
++	vdso_data->mult = tk->tkr_mono.mult;
++	vdso_data->shift = shift;
++	set_clock(CLOCK_REALTIME, tk, tk->xtime_sec, tk->tkr_mono.xtime_nsec);
++	set_clock(CLOCK_MONOTONIC, tk, mono_seconds, mono_ns);
++	set_clock(CLOCK_BOOTTIME, tk, mono_seconds + boot.tv_sec,
++		  mono_ns + ((u64)boot.tv_nsec << shift));
++	vdso_data->usable = vdso_data->frequency &&
++		!strcmp(tk->tkr_mono.clock->name, "timer");
++	smp_wmb();
++	WRITE_ONCE(vdso_data->sequence, vdso_data->sequence + 1);
++	return NOTIFY_OK;
++}
++
++static struct notifier_block timekeeping_block = {
++	.notifier_call = timekeeping_changed,
++};
++
++static int __init vdso_data_init(void)
++{
++	static struct page *pages[2] __ro_after_init;
++	static struct page *no_pages[2] __ro_after_init;
++
++	BUILD_BUG_ON(TIMER_MULTIPLIER != 1 << UML_VDSO_CYCLE_SHIFT);
++	BUILD_BUG_ON(offsetof(struct uml_vdso_data, frequency) != UML_VDSO_FREQUENCY ||
++		     offsetof(struct uml_vdso_data, mult) != UML_VDSO_MULT ||
++		     offsetof(struct uml_vdso_data, clocks) != UML_VDSO_CLOCKS);
++	pages[0] = alloc_page(GFP_KERNEL | __GFP_ZERO);
++	if (!pages[0])
++		return -ENOMEM;
++	data_mapping.pages = pages;
++	no_pages[0] = ZERO_PAGE(0);
++	no_data_mapping.pages = no_pages;
++	vdso_data = page_address(pages[0]);
++	vdso_data->frequency = os_counter_frequency();
++	return pvclock_gtod_register_notifier(&timekeeping_block);
++}
++
+ static int __init vdso_init(void)
+ {
+ 	size_t size = uml_arm64_vdso_end - uml_arm64_vdso_start;
+@@ -60,6 +144,8 @@
+ 		memcpy(page_address(pagelist[i]),
+ 		       uml_arm64_vdso_start + i * PAGE_SIZE, chunk);
+ 	}
++	if (vdso_data_init())
++		goto oom_pages;
+ 	vdso_mapping.pages = pagelist;
+ 	return 0;
+ 
+@@ -82,9 +168,18 @@
+ 	if (!vdso_mapping.pages)
+ 		return 0;
+ 
+-	base = get_unmapped_area(NULL, 0, len, 0, 0);
++	base = get_unmapped_area(NULL, 0, len + PAGE_SIZE, 0, 0);
+ 	if (IS_ERR_VALUE(base))
+ 		return base;
++
++	vma = _install_special_mapping(mm, base, PAGE_SIZE,
++				       VM_READ | VM_MAYREAD | VM_SEALED_SYSMAP,
++				       !IS_ENABLED(CONFIG_TIME_NS) ||
++				       current->nsproxy->time_ns == &init_time_ns ?
++					       &data_mapping : &no_data_mapping);
++	if (IS_ERR(vma))
++		return PTR_ERR(vma);
++	base += PAGE_SIZE;
+ 
+ 	/*
+ 	 * As native arm64 maps its vDSO: sealed where system mappings are, and

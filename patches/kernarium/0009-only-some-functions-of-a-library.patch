@@ -1,0 +1,82 @@
+Convert only the functions that run of a library too large to convert whole.
+
+diff -ru a/tools/aot/rewrite.py b/tools/aot/rewrite.py
+--- a/tools/aot/rewrite.py	2026-12-28 07:56:43
++++ b/tools/aot/rewrite.py	2026-12-28 08:20:36
+@@ -732,7 +732,8 @@
+                  count_retired: bool = False,
+                  count_runs: bool = False,
+                  count_tags: bool = False,
+-                 i8mm_dispatched: bool = False) -> None:
++                 i8mm_dispatched: bool = False,
++                 only: frozenset[int] | None = None) -> None:
+         self.count_retired = count_retired
+         # A diagnostics layout that also counts, in the count word, the runs
+         # of accesses the planner finds and those whose bytes would cross a
+@@ -762,6 +763,11 @@
+                           if segment.vaddr <= f.start and
+                           f.end <= segment.vaddr + segment.filesz and
+                           f.start % 4 == 0 and f.end % 4 == 0]
++        if only is not None:
++            # ouncarium: the engine runs the other functions of the library.
++            self.functions = [f for f in self.functions if f.start in only]
++            if len(self.functions) != len(only):
++                raise ValueError(f"{name}: not the functions of this file")
+         self.covered: set[int] = set()
+         for function in self.functions:
+             self.covered.update(range(function.start, function.end, 4))
+@@ -774,7 +780,7 @@
+         # ouncarium: the console has no FEAT_I8MM and no FEAT_SHA512, and a
+         # handler of an illegal instruction cannot run there: both step.
+         self.i8mm_ranges = []
+-        self.text_coverage = self._cover_unsized_text()
++        self.text_coverage = self._cover_unsized_text() if only is None else {}
+         self.i8mm_native: list[int] = []
+         self.i8mm_stepped: list[int] = []
+         self.entry_labels: list[int] = []
+@@ -3403,12 +3409,13 @@
+     count_runs = len(job) > 4 and job[4]
+     count_tags = len(job) > 5 and job[5]
+     i8mm_dispatched = len(job) > 6 and job[6]
++    only = job[7] if len(job) > 7 else None
+     decoder = a64decode.Decoder(a64decode.DEFAULT_TABLE)
+     layout = read_layout(LAYOUT_HEADER)
+     data = pathlib.Path(file_path).read_bytes()
+     elf = elf64.Elf(data)
+     library = Library(index, name, elf, decoder, layout, count_retired,
+-                      count_runs, count_tags, i8mm_dispatched)
++                      count_runs, count_tags, i8mm_dispatched, only)
+     segment = library.segment
+     digests = []
+     pages = []
+@@ -3625,6 +3632,10 @@
+                         "component, e.g. /system/framework/arm64/boot*.oat "
+                         "(a match with no executable code is skipped); "
+                         "repeatable")
++    parser.add_argument("--only", action="append", default=[],
++                        type=pathlib.Path, metavar="FILE",
++                        help="convert only the functions FILE names of its "
++                        "library; repeatable")
+     parser.add_argument("--generated", action="append", default=[],
+                         metavar="GUESTPATH=FILE",
+                         help="a library generated for the tests (tools/aot/"
+@@ -3677,8 +3688,18 @@
+         parser.error("--count-tags and --count-runs share the count word")
+     arguments.library, skipped = expand_libraries(
+         arguments.root, mounts, arguments.library)
++    # ouncarium: a file of --only is the library's path, its SHA-256 and the
++    # address of each function to convert.
++    only = {}
++    for file in arguments.only:
++        path, digest, *starts = file.read_text().split()
++        source = resolve_library(arguments.root, mounts, path)
++        if hashlib.sha256(source.read_bytes()).hexdigest() != digest:
++            parser.error(f"{source} is not the file that {file} describes")
++        only[path] = frozenset(int(start, 16) for start in starts)
+     jobs = [(index, path, str(resolve_library(arguments.root, mounts, path)),
+-             count, runs, tags, path in arguments.i8mm_dispatched)
++             count, runs, tags, path in arguments.i8mm_dispatched,
++             only.get(path))
+             for index, path in enumerate(arguments.library)]
+     for item in arguments.generated:
+         guest, _, host = item.partition("=")

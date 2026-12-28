@@ -1,0 +1,102 @@
+um: memory in the graphics card's window
+
+The window is a range of physical addresses above all RAM. The program knows what is there, page by
+page. The kernel itself reaches such memory at the address that the program has for it, so that
+read(), write() and futexes work on it.
+
+--- a/arch/um/kernel/physmem.c
++++ b/arch/um/kernel/physmem.c
+@@ -20,6 +20,9 @@
+ #include <kern_util.h>
+ #include <mem_user.h>
+ #include <os.h>
++#ifdef UML_HOST_OUNCE
++#include "../os-Ounce/host/uml_ounce_host.h"
++#endif
+ 
+ static int physmem_fd = -1;
+ 
+@@ -665,6 +668,10 @@
+ 		fd = physmem_fd;
+ 		*offset_out = phys;
+ 	}
++#ifdef UML_HOST_OUNCE
++	else if (phys >= OUNCE_WINDOW_PHYS)
++		fd = ounce_window(phys - OUNCE_WINDOW_PHYS, offset_out);
++#endif
+ 	else if (phys < __pa(end_iomem)) {
+ 		struct iomem_region *region = iomem_regions;
+ 
+--- a/arch/um/kernel/skas/uaccess.c
++++ b/arch/um/kernel/skas/uaccess.c
+@@ -22,6 +22,9 @@
+ #include <mem_user.h>
+ #include <os.h>
+ #include <skas.h>
++#ifdef UML_HOST_OUNCE
++#include "../../os-Ounce/host/uml_ounce_host.h"
++#endif
+ 
+ struct user_walk {
+ 	struct mm_struct *mm;
+@@ -305,7 +308,49 @@
+ 	return NULL;
+ #endif
+ }
++
++#ifdef UML_HOST_OUNCE
++/*
++ * Memory in the graphics card's window has no struct page, but the kernel can
++ * reach it where the program has it.  It stays there as long as a PTE names
++ * it, so the access happens under the PTE lock; no op sleeps.
++ */
++static bool window_op(unsigned long addr, int len, int is_write,
++		      int (*op)(unsigned long addr, int len, void *arg),
++		      void *arg, int *result)
++{
++	struct user_walk walk;
++	bool done = false;
++	spinlock_t *ptl;
++	pte_t *ptep;
+ 
++	if (current->mm == NULL)
++		return false;
++	user_walk_begin(&walk, current->mm, !faulthandler_disabled());
++	ptep = user_walk_lock_pte(&walk, addr, &ptl);
++	if (ptep != NULL) {
++		pte_t value = ptep_get(ptep);
++		unsigned long phys = pte_val(value) & PAGE_MASK;
++
++		if (pte_present(value) && phys >= OUNCE_WINDOW_PHYS &&
++		    (is_write ? pte_write(value) : pte_read(value))) {
++			void *page = ounce_window_pointer(phys - OUNCE_WINDOW_PHYS);
++
++			if (page) {
++				pagefault_disable();
++				*result = op((unsigned long)page +
++					     (addr & ~PAGE_MASK), len, arg);
++				pagefault_enable();
++				done = true;
++			}
++		}
++		pte_unmap_unlock(ptep, ptl);
++	}
++	user_walk_end(&walk);
++	return done;
++}
++#endif
++
+ static int do_op_one_page(unsigned long addr, int len, int is_write,
+ 		 int (*op)(unsigned long addr, int len, void *arg), void *arg)
+ {
+@@ -328,6 +373,10 @@
+ 	}
+ #endif
+ 	if (!page) {
++#ifdef UML_HOST_OUNCE
++		if (window_op(addr, len, is_write, op, arg, &n))
++			return n;
++#endif
+ #ifdef UML_HOST_DARWIN
+ 		darwin_uaccess_checkpoint(may_sleep);
+ #endif

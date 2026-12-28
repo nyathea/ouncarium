@@ -1,0 +1,1294 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/* Starts Android on the console, and tests the graphics and videos.
+ *
+ * The log of what runs goes to the SD card. A start that hangs can be ended by a fault
+ * made on purpose: kaiHEN's crash report then has the place where every thread is.
+ * tools/symbolize.py names both. */
+#include "battery.hpp"
+#include "clocks.hpp"
+#include "disk.hpp"
+#include "display.hpp"
+#include "host/horizon/kernel_files.hpp"
+#include "internet.hpp"
+#include "profile.hpp"
+#include "programs.hpp"
+#include "speed.hpp"
+#include "touches.hpp"
+#include "host/port/ahead_code.hpp"
+#include "host/port/code_publisher.hpp"
+#include "host/horizon/code_address.hpp"
+#include "host/horizon/jit_status.hpp"
+#include "host/port/tiering.hpp"
+#include "host/horizon/kernel_console.hpp"
+#include "host/horizon/memory_object.hpp"
+#include "host/port/jit_memory.hpp"
+#include "runtime/devices/gpu.hpp"
+#include "apps/boot/speaker.hpp"
+#include "memory/domain_heap.hpp"
+#include "runtime/devices/sound.hpp"
+#include "runtime/devices/network.hpp"
+#include "runtime/devices/touchscreen.hpp"
+#include "runtime/devices/video.hpp"
+#include "runtime/video/check.hpp"
+#include "runtime/graphics/check.hpp"
+#include "runtime/graphics/renderer.hpp"
+#include "runtime/kernel/image.hpp"
+#include "runtime/kernel/lending.hpp"
+#include "runtime/kernel/run.hpp"
+#include "uml_ounce_host.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cinttypes>
+#include <condition_variable>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <pthread.h>
+#include <sstream>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+#include <kaihen.h>
+#include <switch.h>
+#include <switch2/memory/heap.h>
+
+namespace {
+
+/* From CMakeLists.txt. */
+constexpr const char *version = OUNCARIUM_VERSION;
+constexpr const char *directory = "sdmc:/switch/ouncarium";
+/* Its name before version 51. */
+constexpr const char *old_directory = "sdmc:/switch/ouncedroid";
+/* What get-android.py puts together, and the disk that Android writes
+ * to. */
+constexpr const char *android_system = "sdmc:/switch/ouncarium/android/system.img";
+constexpr const char *android_options = "sdmc:/switch/ouncarium/android/options.txt";
+/* Which of its programs are turned off, and what it was told of that last. */
+constexpr const char *android_programs = "sdmc:/switch/ouncarium/android/off.txt";
+constexpr const char *android_programs_done = "sdmc:/switch/ouncarium/android/off.done";
+/* How many MiB stay with the GPU and everything else outside of Android, for who wants
+ * another number than choose_ram() has. */
+constexpr const char *android_gpu_memory = "sdmc:/switch/ouncarium/android/gpu-memory.txt";
+/* There while a PC may install apps. */
+constexpr const char *android_apps = "sdmc:/switch/ouncarium/android/pc-apps.on";
+constexpr const char *android_recipe = "sdmc:/switch/ouncarium/android/data.recipe";
+constexpr const char *android_data = "sdmc:/switch/ouncarium/android/data.img";
+/* The code of Android's libraries, made ahead of time. Android starts without it too. */
+constexpr const char *android_code = "sdmc:/switch/ouncarium/android/aot.bin";
+constexpr const char *android_disks[] = {
+	"initrd=/sdmc/switch/ouncarium/android/system.img",
+	"ubd0rt=/sdmc/switch/ouncarium/android/system.img",
+	"ubd1dt=/sdmc/switch/ouncarium/android/data.img",
+};
+/* What the kernel prints when Android is up. */
+constexpr std::string_view android_is_up = "(sys.boot_completed=1)";
+/* Where Android listens for a PC, and the console for Android. */
+constexpr std::uint16_t apps_port = 5555;
+constexpr ouncarium::network::Address android_address = ouncarium::network::address(10, 0, 2, 15);
+/* All that the console gives an application: the threads of the GPU's driver and of the
+ * devices need a twentieth of a core, and go first where a guest CPU runs as well. */
+unsigned guest_cpus = 0;
+constexpr unsigned few_cpus = 4;
+unsigned all_cpus()
+{
+	return static_cast<unsigned>(std::clamp(ounce_cpu_count(), 1, ouncarium::most_cpus));
+}
+
+/* What a button starts. */
+struct Choice final {
+	u64 button;
+	const char *key;
+	const char *description;
+	const char *log;
+	bool android;
+	/* The kernel's options. */
+	std::vector<std::string> arguments;
+};
+
+const Choice choices[] = {
+	{HidNpadButton_R, "R", "start Android", "linux-android.txt", true, {"logcat=I"}},
+	{HidNpadButton_ZR, "ZR", "test the graphics and the videos", "linux-graphics.txt", false, {}},
+};
+
+/* The kernel aligns its first stack by the image's address, and the heap has
+ * large blocks of this alignment only (host/horizon/executable_memory.cpp). */
+constexpr std::size_t alignment = 0x10000;
+
+Display display;
+Clocks clocks{Speed::megahertz};
+/* The menu's choice. */
+bool fast_clocks = true;
+
+/* A copy on the SD card of what is on the screen. */
+class Log final {
+public:
+	/* Either each text is on the card before the call returns, or, with a
+	 * time between them, a thread writes: Android says too much to wait for the
+	 * card each time. */
+	void open(const std::string &path, std::chrono::milliseconds between = {})
+	{
+		const bool at_once = between.count() == 0;
+		between_ = between;
+		std::string before;
+		{
+			std::lock_guard lock{mutex_};
+			file_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+			at_once_ = at_once;
+			before.swap(waiting_);
+			opened_ = true;
+			if (file_ >= 0)
+				put(before);
+		}
+		if (file_ < 0 || at_once)
+			return;
+		at_once_ = pthread_create(&thread_, nullptr,
+			[](void *log) -> void * {
+				static_cast<Log *>(log)->write_often();
+				return nullptr;
+			}, this) != 0;
+		has_thread_ = !at_once_;
+	}
+
+	void add(std::string_view text)
+	{
+		std::lock_guard lock{mutex_};
+		/* What the menu has to say waits for the file. */
+		if (!opened_)
+			waiting_ += text;
+		if (file_ < 0)
+			return;
+		if (at_once_)
+			put(text);
+		else
+			waiting_ += text;
+	}
+
+	/* For what may be the last thing that the program says. */
+	void add_now(std::string_view text)
+	{
+		add(text);
+		std::lock_guard lock{mutex_};
+		if (file_ >= 0 && !waiting_.empty())
+			put(std::exchange(waiting_, {}));
+	}
+
+	void close()
+	{
+		{
+			std::lock_guard lock{mutex_};
+			ending_ = true;
+		}
+		changed_.notify_all();
+		if (has_thread_)
+			pthread_join(thread_, nullptr);
+		has_thread_ = false;
+		if (file_ >= 0)
+			::close(file_);
+		file_ = -1;
+	}
+
+private:
+	void put(std::string_view text)
+	{
+		(void)!::write(file_, text.data(), text.size());
+		(void)fsync(file_);
+	}
+
+	void write_often()
+	{
+		(void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 5, u32{1} << 5);
+		std::unique_lock lock{mutex_};
+		for (;;) {
+			changed_.wait_for(lock, between_,
+				[this] { return ending_; });
+			const bool last = ending_;
+			std::string text;
+			text.swap(waiting_);
+			lock.unlock();
+			if (!text.empty())
+				put(text);
+			if (last)
+				return;
+			lock.lock();
+		}
+	}
+
+	std::mutex mutex_;
+	std::condition_variable changed_;
+	std::string waiting_;
+	std::chrono::milliseconds between_{};
+	pthread_t thread_{};
+	int file_{-1};
+	bool opened_{};
+	bool at_once_{true};
+	bool has_thread_{};
+	bool ending_{};
+};
+Log log_file;
+Profile profile;
+
+std::atomic<bool> android_up{false};
+
+/* From any thread. */
+void output(std::string_view text)
+{
+	if (text.find(android_is_up) != text.npos)
+		android_up.store(true, std::memory_order_relaxed);
+	log_file.add(text);
+	display.write(text);
+}
+
+/* From the GPU's driver. */
+void driver_message(std::string_view text)
+{
+	log_file.add_now(text);
+	std::string shown;
+	for (const char character : text) {
+		if (character == '\n')
+			shown += '\r';
+		shown += character;
+	}
+	display.write(shown);
+}
+
+[[gnu::format(printf, 1, 2)]] void say(const char *format, ...)
+{
+	char text[512];
+	va_list arguments;
+	va_start(arguments, format);
+	std::vsnprintf(text, sizeof(text), format, arguments);
+	va_end(arguments);
+	log_file.add(std::string{text} + "\n");
+	/* Linux's terminal does not return by itself. */
+	display.write(std::string{text} + "\r\n");
+}
+
+/* One frame; what there is to say about the input is for the log only. */
+bool frame()
+{
+	const bool open_program = display.frame();
+	if (const std::string report = display.take_report(); !report.empty())
+		log_file.add(report);
+	return open_program;
+}
+
+/* What the disks of the guest cost up to now. */
+std::string describe_card()
+{
+	const ouncarium::CardUse use = ouncarium::card_use();
+	std::string line = "SD card so far:";
+	const auto add = [&](const char *name, const ouncarium::CardUse::Sum &sum) {
+		char text[120];
+		const double seconds = static_cast<double>(sum.nanoseconds) / 1e9;
+		std::snprintf(text, sizeof(text), " %llu %s, %.1f MB, %.2f s, %.2f ms each;",
+			static_cast<unsigned long long>(sum.count), name,
+			static_cast<double>(sum.bytes) / 1e6, seconds,
+			sum.count != 0 ? seconds * 1e3 / static_cast<double>(sum.count) : 0.0);
+		line += text;
+	};
+	add("small reads", use.small_reads);
+	add("reads", use.reads);
+	add("writes", use.writes);
+	line.back() = '\n';
+	return line;
+}
+
+std::vector<char> read_file(const char *path)
+{
+	std::vector<char> data;
+	struct stat status;
+	const int file = open(path, O_RDONLY);
+	if (file < 0)
+		return data;
+	if (fstat(file, &status) == 0) {
+		data.resize(static_cast<std::size_t>(status.st_size));
+		std::size_t done = 0;
+		while (done < data.size()) {
+			const auto length = read(file, data.data() + done, data.size() - done);
+			if (length <= 0)
+				break;
+			done += static_cast<std::size_t>(length);
+		}
+		data.resize(done);
+	}
+	close(file);
+	return data;
+}
+
+/* Most of the heap is zero already, and what is not touched costs nothing. */
+void clear(std::byte *memory, std::size_t bytes)
+{
+	constexpr std::size_t page = 4096;
+	for (std::size_t at = 0; at < bytes; at += page) {
+		const auto *const words =
+			reinterpret_cast<const std::uint64_t *>(memory + at);
+		std::uint64_t any = 0;
+		for (std::size_t index = 0; index < page / sizeof(*words); ++index)
+			any |= words[index];
+		if (any != 0)
+			std::memset(memory + at, 0, page);
+	}
+}
+
+/* The kernel's image and guest RAM behind it, in one mapping. */
+class Memory final {
+public:
+	explicit Memory(std::size_t bytes) : bytes_(bytes) {}
+	Memory(const Memory &) = delete;
+	Memory &operator=(const Memory &) = delete;
+
+	bool allocate()
+	{
+		source_ = static_cast<std::byte *>(aligned_alloc(alignment, bytes_));
+		if (source_ == nullptr) {
+			say("no memory for %zu MiB of guest RAM", bytes_ >> 20);
+			return false;
+		}
+		clear(source_, bytes_);
+		/* The engine's lowest address for the kernel. */
+		constexpr std::uintptr_t lowest = 0xc'0000'0000;
+		const auto found = ouncarium::reserve_code_address(source_, bytes_, lowest);
+		run_ = found.address;
+		reservation_ = found.reservation;
+		if (reservation_ == nullptr)
+			say("no address for guest RAM");
+		return reservation_ != nullptr;
+	}
+
+	bool map(std::size_t code_bytes, std::size_t image_bytes)
+	{
+		armDCacheFlush(source_, image_bytes);
+		const KaihenJitImageRange ranges[] = {
+			{0, code_bytes, Perm_Rx, 0},
+			{code_bytes, bytes_ - code_bytes, Perm_Rw, 0},
+		};
+		const Result rc =
+			kaihenMapJitImage(run_, source_, bytes_, ranges, 2);
+		if (R_FAILED(rc)) {
+			say("mapping the kernel: %#x", rc);
+			return false;
+		}
+		mapped_ = true;
+		armICacheInvalidate(run_, code_bytes);
+		return true;
+	}
+
+	~Memory()
+	{
+		/* The GPU's driver keeps some blocks for the next program until it ends itself. */
+		if (mapped_ && ouncarium::lending::in_use())
+			return;
+		if (mapped_ && R_FAILED(kaihenUnmapJitImage(run_, source_, bytes_)))
+			return; /* the loader tries again; the heap must not have it */
+		ouncarium::release_code_address(reservation_);
+		std::free(source_);
+	}
+
+	[[nodiscard]] std::byte *source() const { return source_; }
+	[[nodiscard]] std::byte *run() const { return run_; }
+
+private:
+	const std::size_t bytes_;
+	std::byte *source_{};
+	std::byte *run_{};
+	VirtmemReservation *reservation_{};
+	bool mapped_{};
+};
+
+/* What it costs that one core wakes another that sleeps: there and back, with the calls
+ * that the guest's CPUs use. */
+void time_a_wake()
+{
+	constexpr int rounds = 1000;
+	static unsigned int turn = 0;
+	const auto take_turns = [](unsigned int own) {
+		(void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, static_cast<s32>(own),
+			u32{1} << own);
+		for (int round = 0; round < rounds; ++round) {
+			while (__atomic_load_n(&turn, __ATOMIC_ACQUIRE) != own)
+				(void)ounce_wait(&turn, own ^ 1U, 20'000'000);
+			__atomic_store_n(&turn, own ^ 1U, __ATOMIC_SEQ_CST);
+			ounce_wake(&turn, 1);
+		}
+	};
+	const auto start = ounce_monotonic_ns();
+	std::thread other{take_turns, 1U};
+	std::thread one{take_turns, 0U};
+	one.join();
+	other.join();
+	say("one core wakes another and is woken by it in %.1f us",
+		static_cast<double>(ounce_monotonic_ns() - start) / rounds / 1e3);
+}
+
+void wait_for_ahead_code();
+
+/* Android's pictures, its programs' textures, the video decoder and the engine come from the
+ * same heap as guest RAM, and take what they need and no more (docs/ARCHITECTURE.md, "Memory").
+ * The log says how little was free at the worst. */
+std::size_t choose_ram()
+{
+	constexpr std::size_t most = std::size_t{8} << 30, least = std::size_t{2} << 30, step = std::size_t{64} << 20;
+	std::size_t others = std::size_t{1500} << 20;
+	if (std::ifstream file{android_gpu_memory}; file) {
+		std::size_t wanted = 0;
+		if (file >> wanted && wanted >= 1400 && wanted <= 5000)
+			others = wanted << 20;
+		say("gpu-memory.txt: %zu MiB stay outside of Android", others >> 20);
+	}
+	const std::size_t free = heapGetFreeSize();
+	std::size_t bytes = most;
+	while (bytes > least && bytes + others > free)
+		bytes -= step;
+	say("%zu MiB of RAM for Linux, of %zu MiB free", bytes >> 20, free >> 20);
+	return bytes;
+}
+
+enum class State { running, ended, gave_up };
+std::atomic<State> state{State::running};
+
+void *run_linux(void *argument)
+{
+	const Choice &choice = *static_cast<const Choice *>(argument);
+	const auto finish = [](State how) {
+		state.store(how, std::memory_order_release);
+		return nullptr;
+	};
+	time_a_wake();
+	ouncarium::become_guest_cpu(0);
+	s32 priority = -1;
+	(void)svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
+	say("guest CPU 0: core %u, priority %d", svcGetCurrentProcessorNumber(),
+		priority);
+
+	const auto file = read_file("romfs:/vmlinux");
+	const ouncarium::KernelImage image{std::as_bytes(std::span{file})};
+	if (!image.failure().empty()) {
+		say("romfs:/vmlinux: %s", image.failure().c_str());
+		return finish(State::ended);
+	}
+	/* The code's memory comes first, so that what is free then is free. */
+	wait_for_ahead_code();
+	std::size_t ram_bytes = choose_ram();
+	/* What games may borrow of it. Linux uses it like the rest until then, but not for what
+	 * it cannot move, and of that it has less than this leaves. Not when the user set aside
+	 * memory for the GPU in gpu-memory.txt. */
+	if (!std::ifstream{android_gpu_memory})
+		ouncarium::lending::allow(ram_bytes / 5 * 2);
+	std::optional<Memory> space;
+	std::uintptr_t address = 0;
+	const auto prepare = [&] {
+		space.emplace(ram_bytes);
+		if (!space->allocate())
+			return false;
+		address = reinterpret_cast<std::uintptr_t>(space->run());
+		const std::string failure =
+			image.load(space->source(), address, ouncarium::kernel_import);
+		if (!failure.empty()) {
+			say("%s", failure.c_str());
+			return false;
+		}
+		/* tools/symbolize.py reads this line. */
+		say("kernel at %#" PRIxPTR ", code %#zx, image %#zx, RAM %zu MiB", address,
+			image.code_bytes(), image.bytes(), ram_bytes >> 20);
+		return space->map(image.code_bytes(), image.bytes());
+	};
+	while (!prepare()) {
+		/* What versions before 25 had. */
+		constexpr std::size_t proven = std::size_t{3} << 30;
+		space.reset();
+		if (ram_bytes <= proven)
+			return finish(State::ended);
+		ram_bytes = proven;
+	}
+	const Memory &memory = *space;
+	std::string failure;
+	say("guest RAM %s; a read from anywhere in 512 MiB of it takes %.0f ns",
+		ouncarium::in_large_blocks(memory.run(), memory.source()) ?
+			"can have large blocks" : "is in small pages",
+		Speed::read_nanoseconds(memory.run(),
+			std::min(ram_bytes, std::size_t{512} << 20)));
+	const std::size_t jit_bytes = ouncarium::jit_memory_bytes();
+	const auto status = ouncarium::jit_status();
+	say("JIT memory: %zu MiB (%s, result %#x)", jit_bytes >> 20, status.stage, status.result);
+
+	const int descriptor = ouncarium::name_memory(memory.run(), ram_bytes);
+	ouncarium::KernelOptions options;
+	options.engine = uml::cpu::EngineKind::jit;
+	options.cpus = guest_cpus;
+	options.arguments = choice.arguments;
+	options.arguments.emplace_back("console=ttyS0");
+	const u64 start = armGetSystemTick();
+	const int result = ouncarium::run_kernel(image.entry(address),
+		{memory.source(), memory.run(), ram_bytes, descriptor}, options, failure);
+	profile.stop();
+	if (!failure.empty())
+		say("%s", failure.c_str());
+	say("kernel ended with status %d after %.2f s", result,
+		static_cast<double>(armGetSystemTick() - start) /
+			static_cast<double>(armGetSystemTickFreq()));
+	const auto requests = ouncarium::jit_requests();
+	say("JIT code: %" PRIu64 " requests with %" PRIu64 " KiB and %" PRIu64
+		" pieces, %.2f s", requests.count, requests.bytes >> 10,
+		requests.ranges, static_cast<double>(requests.ticks) /
+			static_cast<double>(armGetSystemTickFreq()));
+	const auto waits = ouncarium::code::use();
+	say("CPUs waited %" PRIu64 " times for code, %.2f s", waits.waits,
+		static_cast<double>(waits.wait_nanoseconds) / 1e9);
+	const auto use = ouncarium::engine_use();
+	say("guest code: %" PRIu64 " M instructions interpreted, %" PRIu64
+		" M translated, %" PRIu64 " M ahead of time, %.2f s on all CPUs",
+		use.interpreted / 1'000'000, use.translated / 1'000'000,
+		use.ahead / 1'000'000, use.seconds);
+	close(descriptor);
+	return finish(State::ended);
+}
+
+/* Waits for one of the buttons; 0 when the system wants the program to end. */
+u64 wait_for(u64 buttons)
+{
+	while (frame())
+		if (const u64 down = display.pressed() & buttons; down != 0)
+			return down;
+	return 0;
+}
+
+bool can_start(const Choice &choice)
+{
+	return !choice.android || has_disk(android_system);
+}
+
+bool takes_apps()
+{
+	return has_disk(android_apps);
+}
+
+void set_takes_apps(bool on)
+{
+	if (!on) {
+		(void)unlink(android_apps);
+		return;
+	}
+	const int file = open(android_apps, O_WRONLY | O_CREAT, 0666);
+	if (file >= 0)
+		(void)close(file);
+}
+
+void show_menu()
+{
+	display.write("\x1b[H\x1b[J\x1b[1mOuncarium, version " +
+		std::string{version} + "\x1b[m\n\n");
+	for (const Choice &choice : choices)
+		if (can_start(choice))
+			display.write(std::string{"  "} + choice.key +
+				std::string(std::strlen(choice.key) > 2 ? 2 : 4 - std::strlen(choice.key), ' ') +
+				choice.description + "\n");
+	display.write(fast_clocks ?
+		"  ZL  higher clocks for the CPU and the RAM: \x1b[1mon\x1b[m (warmer, and the battery "
+		"lasts less)\n" :
+		"  ZL  higher clocks for the CPU and the RAM: \x1b[1moff\x1b[m\n");
+	if (all_cpus() > few_cpus)
+		display.write("  Down  CPU cores for Android: \x1b[1m" + std::to_string(guest_cpus) +
+			"\x1b[m of " + std::to_string(all_cpus()) + "\n");
+	if (has_disk(android_system)) {
+		display.write(takes_apps() ?
+			"  Up  let a PC on your network install apps in Android: \x1b[1mon\x1b[m\n" :
+			"  Up  let a PC on your network install apps in Android: \x1b[1moff\x1b[m\n");
+	}
+	display.write("  +   leave\n\n");
+	if (has_disk(android_system) && takes_apps()) {
+		const std::string own = open_internet() ? own_address() : std::string{};
+		display.write(own.empty() ? "The console is not connected to a network now.\n\n" :
+			"When Android is up, on the PC: adb connect " + own +
+			"\nAndroid asks once whether it may. Then: adb install APP.apk\n\n");
+	}
+	if (!has_disk(android_system))
+		display.write("Android is not on the SD card: it belongs in "
+			"/switch/ouncarium/android. get-android.py gets it, on a computer.\n");
+}
+
+/* Null when there is nothing to start. */
+const Choice *choose()
+{
+	for (;;) {
+		show_menu();
+		u64 buttons = HidNpadButton_Plus | HidNpadButton_ZL;
+		if (has_disk(android_system))
+			buttons |= HidNpadButton_Up;
+		if (all_cpus() > few_cpus)
+			buttons |= HidNpadButton_Down;
+		for (const Choice &choice : choices)
+			if (can_start(choice))
+				buttons |= choice.button;
+		const u64 pressed = wait_for(buttons);
+		for (const Choice &choice : choices)
+			if ((pressed & choice.button) != 0)
+				return &choice;
+		if ((pressed & HidNpadButton_Up) != 0) {
+			set_takes_apps(!takes_apps());
+			continue;
+		}
+		if ((pressed & HidNpadButton_Down) != 0) {
+			guest_cpus = guest_cpus == few_cpus ? all_cpus() : few_cpus;
+			continue;
+		}
+		if ((pressed & HidNpadButton_ZL) != 0) {
+			fast_clocks = !fast_clocks;
+			continue;
+		}
+		return nullptr;
+	}
+}
+
+/* kaiHEN's crash report then says where every thread is. */
+[[noreturn]] void end_by_fault()
+{
+	log_file.add(clocks.restore());
+	say("ended by a fault made on purpose");
+	log_file.close();
+	asm volatile("udf #0x0ddc");
+	__builtin_unreachable();
+}
+
+/* What + does. It takes two presses to end anything. */
+class PowerButton final {
+public:
+	static constexpr const char *help =
+		"-: Android's picture or this log   + twice: end Android";
+
+	/* Somebody should read what it says. */
+	[[nodiscard]] bool is_pressed() const { return stage_ != Stage::idle; }
+
+	void press()
+	{
+		if (stage_ == Stage::idle) {
+			stage_ = Stage::warned;
+			until_ = armGetSystemTick() + 5 * armGetSystemTickFreq();
+			display.set_help(
+				"Press + again to end Android at once. Its own power menu also saves "
+				"what changed in the last ten seconds: swipe down from the top left "
+				"of the screen and touch the power sign.");
+		} else if (stage_ == Stage::warned) {
+			stage_ = Stage::ending;
+			until_ = armGetSystemTick() + 8 * armGetSystemTickFreq();
+			log_file.add("power button\n");
+			display.set_help("Linux is ending. If it hangs, press + again: the "
+				"program ends with a crash report that shows where it hangs.");
+			ouncarium::press_power_button();
+		} else if (stage_ != Stage::ending || armGetSystemTick() > until_) {
+			/* An end takes a second or two; one more press in that time means nothing. */
+			end_by_fault();
+		}
+	}
+
+	void frame()
+	{
+		if (stage_ == Stage::warned && armGetSystemTick() > until_) {
+			stage_ = Stage::idle;
+			display.set_help(help);
+		}
+	}
+
+private:
+	enum class Stage { idle, warned, ending };
+	Stage stage_{Stage::idle};
+	u64 until_{};
+};
+
+/* What draws while the GPU is in use, and the text over it. */
+std::shared_ptr<ouncarium::graphics::Renderer> renderer;
+/* The guest's, when it has a picture to touch. */
+ouncarium::devices::Touchscreen *touchscreen;
+ouncarium::devices::Gpu *graphics_card;
+ouncarium::devices::Network *network_card;
+ouncarium::devices::Sound *sound_card;
+std::optional<Programs> programs;
+
+/* Hands the console's screen to the GPU. Without one the screen stays as it is. */
+bool open_graphics()
+{
+	const u64 start = armGetSystemTick();
+	say("Opening the GPU; heap %" PRIu64 " MiB free", heapGetFreeSize() >> 20);
+	(void)frame();
+	u64 resources = 0, used = 0;
+	(void)svcGetInfo(&resources, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0);
+	(void)svcGetInfo(&used, InfoType_SystemResourceSizeUsed, CUR_PROCESS_HANDLE, 0);
+	log_file.add("system resource: " + std::to_string(used >> 10) + " of " +
+		std::to_string(resources >> 10) + " KiB used\n");
+	ouncarium::graphics::set_message_output(driver_message);
+	display.lend_screen();
+	renderer = ouncarium::graphics::make_renderer({}, {});
+	if (renderer == nullptr) {
+		(void)display.take_screen_back();
+		say("The GPU cannot be used.");
+		return false;
+	}
+	display.show_with([](unsigned width, unsigned height, const std::byte *pixels) {
+		return renderer->cover({width, height, std::size_t{width} * 4, pixels});
+	});
+	say("The GPU is open after %.2f s; heap %" PRIu64 " MiB free",
+		static_cast<double>(armGetSystemTick() - start) /
+			static_cast<double>(armGetSystemTickFreq()), heapGetFreeSize() >> 20);
+	return true;
+}
+
+/* On the thread that opened it, and when nobody draws any more. */
+void close_graphics()
+{
+	if (renderer == nullptr)
+		return;
+	log_file.add_now("closing the GPU\n");
+	display.show_with(nullptr);
+	programs.reset();
+	touchscreen = nullptr;
+	graphics_card = nullptr;
+	network_card = nullptr;
+	sound_card = nullptr;
+	ouncarium::devices::remove_all();
+	renderer = nullptr;
+	log_file.add("the GPU is closed\n");
+}
+
+void test_graphics()
+{
+	if (!open_graphics())
+		return;
+	say("Five seconds of a turning triangle come next. If this takes longer than ten,");
+	say("press +: the program ends with a crash report that shows where it hangs.");
+	(void)frame();
+	/* The text would hide it. */
+	display.set_visible(false);
+	(void)renderer->uncover();
+	/* On another thread, like a guest. */
+	std::atomic<bool> ended{false};
+	bool good = false;
+	std::thread test{[&] {
+		good = ouncarium::graphics::check(*renderer, 5, [](const char *text) {
+			say("%s", text);
+		});
+		ended.store(true, std::memory_order_release);
+	}};
+	const u64 start = armGetSystemTick();
+	while (!ended.load(std::memory_order_acquire)) {
+		(void)frame();
+		if ((display.pressed() & HidNpadButton_Plus) != 0 &&
+		    armGetSystemTick() - start > 10 * armGetSystemTickFreq())
+			end_by_fault();
+	}
+	test.join();
+	display.set_visible(true);
+	say("The graphics are %s.", good ? "right" : "WRONG");
+	/* Whether the GPU could use RAM that Android has and does not need: memory that is
+	 * mapped as Linux's is. */
+	constexpr std::size_t code = 64 << 10, before = 4 << 20, lent = 32 << 20;
+	Memory memory{before + lent};
+	if (!memory.allocate() || !memory.map(code, code))
+		return;
+	const bool borrows = renderer->check_borrowing({memory.run() + before, lent},
+		[](const std::string &text) { say("%s", text.c_str()); });
+	say("The GPU %s use Android's memory.", borrows ? "can" : "CANNOT");
+}
+
+/* Two short videos, with the console's decoder and with FFmpeg. */
+void test_video()
+{
+	using ouncarium::video::Codec;
+	struct Clip final {
+		Codec codec;
+		const char *path;
+	};
+	say("Two short videos are decoded next, twice each. This takes some seconds.");
+	bool good = true;
+	for (const auto &clip : {Clip{Codec::h264, "romfs:/h264.clip"}, Clip{Codec::vp9, "romfs:/vp9.clip"}}) {
+		const auto file = read_file(clip.path);
+		std::atomic<bool> ended{false};
+		std::thread test{[&] {
+			good = ouncarium::video::check(clip.codec,
+				{reinterpret_cast<const std::uint8_t *>(file.data()), file.size()},
+				[](const char *text) { say("%s", text); }) && good;
+			ended.store(true, std::memory_order_release);
+		}};
+		const u64 start = armGetSystemTick();
+		while (!ended.load(std::memory_order_acquire)) {
+			(void)frame();
+			if ((display.pressed() & HidNpadButton_Plus) != 0 &&
+			    armGetSystemTick() - start > 20 * armGetSystemTickFreq())
+				end_by_fault();
+		}
+		test.join();
+	}
+	say("The videos are %s.", good ? "right" : "WRONG");
+}
+
+/* Reads the code of Android's libraries while everything else goes on: it is half a
+ * gigabyte, and useful from the moment it is there. */
+class AheadCode final {
+public:
+	void start()
+	{
+		pthread_attr_t attributes;
+		pthread_attr_init(&attributes);
+		pthread_attr_setstacksize(&attributes, 256 << 10);
+		started_ = pthread_create(&thread_, &attributes, [](void *self) -> void * {
+			static_cast<AheadCode *>(self)->load();
+			return nullptr;
+		}, this) == 0;
+		pthread_attr_destroy(&attributes);
+	}
+
+	/* For the kernel's start: with half a gigabyte being mapped at the same time, the
+	 * graphics card's first answer did not arrive once. */
+	void wait()
+	{
+		if (std::exchange(started_, false))
+			pthread_join(thread_, nullptr);
+	}
+
+	void finish()
+	{
+		stop_.store(true, std::memory_order_relaxed);
+		if (std::exchange(started_, false))
+			pthread_join(thread_, nullptr);
+	}
+
+private:
+	void load()
+	{
+		(void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 5, u32{1} << 5);
+		const u64 start = armGetSystemTick();
+		const std::string failure =
+			ouncarium::load_ahead_code(android_code, stop_);
+		if (failure.empty())
+			say("Android's libraries (aot.bin of version %s) are ready to run after "
+			    "%.1f s; a read from anywhere in them takes %.0f ns",
+				ouncarium::ahead_code_is_lean() ? "29" : "11: the new one is faster",
+				static_cast<double>(armGetSystemTick() - start) /
+					static_cast<double>(armGetSystemTickFreq()),
+				Speed::read_nanoseconds(ouncarium::ahead_code().data(),
+					ouncarium::ahead_code().size()));
+		else
+			say("Android's libraries are translated as they run, which is slower: %s",
+				failure.c_str());
+	}
+
+	pthread_t thread_{};
+	std::atomic<bool> stop_{false};
+	bool started_{};
+};
+AheadCode ahead_code;
+
+void wait_for_ahead_code()
+{
+	ahead_code.wait();
+}
+
+/* Gets what Android needs from the SD card. */
+bool prepare_android(Choice &choice)
+{
+	const bool new_disk = !has_disk(android_data);
+	if (new_disk) {
+		say("Making the disk that Android writes to. This happens once.");
+		const u64 start = armGetSystemTick();
+		if (const std::string failure = make_disk_from(android_recipe, android_data);
+		    !failure.empty()) {
+			say("There is no disk: %s.", failure.c_str());
+			return false;
+		}
+		say("The disk is ready after %.1f s.",
+			static_cast<double>(armGetSystemTick() - start) /
+				static_cast<double>(armGetSystemTickFreq()));
+	}
+	const auto file = read_file(android_options);
+	std::istringstream options{std::string{file.begin(), file.end()}};
+	for (std::string option; options >> option;)
+		choice.arguments.push_back(option);
+	if (choice.arguments.size() < 2) {
+		say("%s cannot be read.", android_options + 5);
+		return false;
+	}
+	choice.arguments.insert(choice.arguments.end(), std::begin(android_disks),
+		std::end(android_disks));
+	/* Android's C library then leaves the top byte of its pointers alone, which it only
+	 * marks to find programs that do the same. The code made ahead of time is quicker
+	 * for addresses without a mark. */
+	choice.arguments.push_back("sysctl.abi.tagged_addr_disabled=1");
+	programs.emplace(android_programs, android_programs_done, new_disk, takes_apps());
+	if (programs->needed())
+		choice.arguments.push_back(programs->option());
+	ahead_code.start();
+	using namespace ouncarium::devices;
+	/* Without the GPU, Android's log still says a lot. */
+	const bool draws = open_graphics();
+	/* The guest's rules for the graphics card are for the first device. */
+	auto card = std::make_unique<Gpu>(ScreenSize{1280, 720},
+		draws ? renderer : ouncarium::graphics::make_blank_renderer());
+	graphics_card = card.get();
+	add(std::move(card));
+	add(std::make_unique<Battery>(read_battery));
+	add(std::make_unique<Video>(ouncarium::video::make_decoder));
+	auto sound = std::make_unique<Sound>(open_speaker);
+	sound_card = sound.get();
+	add(std::move(sound));
+	constexpr HardwareAddress address{2, 0, 0, 0, 0, 1};
+	std::unique_ptr<Network> network;
+	if (open_internet()) {
+		std::optional<ouncarium::network::Door> door;
+		if (takes_apps())
+			door = {apps_port, android_address, apps_port};
+		network = std::make_unique<Network>(address, find_outside, door);
+		network_card = network.get();
+	} else {
+		network = std::make_unique<Network>(address);
+	}
+	log_file.add(describe_internet());
+	add(std::move(network));
+	if (draws) {
+		auto screen = std::make_unique<Touchscreen>();
+		touchscreen = screen.get();
+		add(std::move(screen));
+	}
+	if (programs->needed())
+		add(programs->device());
+	return true;
+}
+
+/* What held the pictures up: the guest's CPUs, the graphics card, or neither. */
+class Use final {
+public:
+	/* Since the last call. */
+	std::string describe()
+	{
+		const u64 now = armGetSystemTick();
+		const double seconds = static_cast<double>(now - since_) /
+			static_cast<double>(armGetSystemTickFreq());
+		since_ = now;
+		char text[900];
+		int length = 0;
+		const auto put = [&](const char *format, auto... values) {
+			if (length < static_cast<int>(sizeof(text)))
+				length += std::snprintf(text + length, sizeof(text) -
+					static_cast<std::size_t>(length), format, values...);
+		};
+		put("%s", "CPUs awake:");
+		std::uint64_t sleeps = 0;
+		std::uint32_t spins = 0;
+		double held_up = 0;
+		for (unsigned cpu = 0; cpu < guest_cpus; ++cpu) {
+			const auto use = ouncarium::cpu_use(static_cast<int>(cpu));
+			auto &old = cpus_[cpu];
+			put(" %.0f", std::max(0.0, 100 * (1 - (use.asleep - old.asleep) / seconds)));
+			sleeps += use.sleeps - old.sleeps;
+			spins += use.spins - old.spins;
+			held_up += std::max(0.0, seconds - (use.asleep - old.asleep) - (use.ran - old.ran));
+			old = use;
+		}
+		const double guest = ouncarium::engine_use().seconds;
+		const auto wakes = ouncarium::wakes();
+		put("%%, held up by other threads %.0f%% of one, in guest code %.0f%% of one; per second %.0f sleeps, %.0f wakes, %.0f k spins\n",
+			100 * held_up / seconds, 100 * (guest - guest_) / seconds, static_cast<double>(sleeps) / seconds,
+			static_cast<double>(wakes - wakes_) / seconds, spins / seconds / 1e3);
+		guest_ = guest;
+		wakes_ = wakes;
+		const auto code = ouncarium::code::use();
+		put("translated code: per second %.0f requests with %.0f pieces and %.0f links; %" PRIu64 " waits, %.1f ms\n",
+			static_cast<double>(code.requests - code_.requests) / seconds,
+			static_cast<double>(code.codes - code_.codes) / seconds,
+			static_cast<double>(code.links - code_.links) / seconds,
+			code.waits - code_.waits,
+			static_cast<double>(code.wait_nanoseconds - code_.wait_nanoseconds) / 1e6);
+		code_ = code;
+		if (graphics_card != nullptr) {
+			const auto card = graphics_card->take_use();
+			put("late pictures: %u over 25 ms, %u over 50, %u over 150, longest %.0f; "
+				"drawing %.0f%%, longest %.0f ms; GPU %.1f ms for a picture, longest %.0f\n",
+				card.over_25, card.over_50, card.over_150, card.longest_gap,
+				card.drawing / seconds / 10, card.longest_drawing,
+				card.pictures == 0 ? 0 : card.waiting / card.pictures,
+				card.longest_waiting);
+		}
+		return text;
+	}
+
+private:
+	ouncarium::code::Use code_{};
+	u64 since_{armGetSystemTick()};
+	ouncarium::CpuUse cpus_[ouncarium::most_cpus]{};
+	double guest_{};
+	std::uint64_t wakes_{};
+};
+
+/* Runs what was chosen. Returns when Linux has ended. */
+void run(const Choice &chosen)
+{
+	using namespace std::chrono_literals;
+	const std::string path = std::string{directory} + "/" + chosen.log;
+	/* Android says too much to wait for the card each time. */
+	log_file.open(path, chosen.android ? 100ms : 0ms);
+	display.write("\x1b[H\x1b[J");
+	say("version %s, %s: %s, %u CPUs; heap %" PRIu64 " MiB free", version, chosen.key,
+		chosen.description, guest_cpus, heapGetFreeSize() >> 20);
+	if (!chosen.android) {
+		test_graphics();
+		test_video();
+		say("done; press + to leave. Log: %s", path.c_str() + 5);
+		(void)wait_for(HidNpadButton_Plus);
+		close_graphics();
+		log_file.close();
+		return;
+	}
+	if (fast_clocks)
+		log_file.add(clocks.raise());
+	else
+		log_file.add("clocks: not raised\n");
+	Choice choice = chosen;
+	if (!prepare_android(choice)) {
+		log_file.add(clocks.restore());
+		say("Press + to leave. Log: %s", path.c_str() + 5);
+		(void)wait_for(HidNpadButton_Plus);
+		close_graphics();
+		log_file.close();
+		return;
+	}
+
+	ouncarium::set_console_output(output);
+	ouncarium::set_kernel_end([](const char *how) {
+		say("%s", how);
+		state.store(State::gave_up, std::memory_order_release);
+	});
+
+	pthread_attr_t attributes;
+	pthread_attr_init(&attributes);
+	pthread_attr_setstacksize(&attributes, 1 << 20);
+	pthread_t thread;
+	const bool started =
+		pthread_create(&thread, &attributes, run_linux, &choice) == 0;
+	if (!started) {
+		say("no thread for the kernel");
+		state = State::ended;
+	}
+
+	PowerButton power;
+	display.set_help(PowerButton::help);
+	bool open_program = true;
+	/* Frames that are left for Linux when the system ends the program. */
+	int left = 5 * 60;
+	const u64 start = armGetSystemTick();
+	bool told_android_up = false;
+	Speed speed;
+	u64 least_free = heapGetFreeSize();
+	const auto tell_speed = [&] {
+		const auto now = speed.measure();
+		const auto use = ouncarium::engine_use();
+		char text[300];
+		std::snprintf(text, sizeof(text), "speed: CPU at %.0f MHz, memory %.0f ns; "
+			"guest: %" PRIu64 " M interpreted, %" PRIu64 " M translated, %" PRIu64
+			" M ahead, %.1f s; %lu late wakes; heap %" PRIu64 " MiB free, %" PRIu64
+			" at the least; engine %zu of %zu MiB\n",
+			now.megahertz, now.memory_nanoseconds, use.interpreted / 1'000'000,
+			use.translated / 1'000'000, use.ahead / 1'000'000, use.seconds,
+			ouncarium::late_wakes(), heapGetFreeSize() >> 20,
+			std::min(least_free, heapGetFreeSize()) >> 20,
+			uml::memory::HeapRegion::instance().committed() >> 20,
+			uml::memory::HeapRegion::reservation() >> 20);
+		log_file.add(text);
+		if (fast_clocks)
+			log_file.add("clocks: " + clocks.describe() + "\n");
+	};
+	std::uint64_t told_bytes = 0;
+	const auto tell_network = [&] {
+		if (network_card == nullptr)
+			return;
+		const auto use = network_card->use();
+		if (use.bytes_in + use.bytes_out == std::exchange(told_bytes, use.bytes_in + use.bytes_out))
+			return;
+		char text[200];
+		std::snprintf(text, sizeof(text), "network: %u connections now, %" PRIu64 " made, %" PRIu64
+			" failed; %.1f MB in, %.1f MB out%s\n", use.connections, use.connected, use.failed,
+			static_cast<double>(use.bytes_in) / 1e6, static_cast<double>(use.bytes_out) / 1e6,
+			use.door_is_open ? "; open for a PC" : "");
+		log_file.add(text);
+	};
+	std::string told_battery;
+	const auto tell_battery = [&] {
+		std::string battery = describe_battery();
+		if (battery != told_battery)
+			log_file.add(battery);
+		told_battery = std::move(battery);
+	};
+	tell_speed();
+	u64 told_speed = start, checked_clocks = start;
+	/* The guest's picture is on the screen from the first on, but what the
+	 * power button says goes before. */
+	bool wants_log = false, shows_log = true;
+	std::uint64_t pictures = 0;
+	u64 counted = start;
+	Use use;
+	std::string vulkan_use;
+	std::optional<TouchReader> touches;
+	if (touchscreen != nullptr)
+		touches.emplace(*touchscreen, display.touch_range());
+	if (started && programs)
+		programs->start([](const std::string &text) { say("%s", text.c_str()); }, [] {
+			if (network_card == nullptr || !takes_apps())
+				return;
+			network_card->open_door();
+			const std::string own = own_address();
+			say("Android is ready for a PC: adb connect %s",
+				own.empty() ? "(the console has no network)" : own.c_str());
+		});
+	for (unsigned round = 0; state.load(std::memory_order_acquire) == State::running; ++round) {
+		if (round % 32 == 0)
+			least_free = std::min(least_free, heapGetFreeSize());
+		if (!frame()) {
+			if (open_program)
+				ouncarium::press_power_button();
+			open_program = false;
+			/* The system may end the program at any time now. */
+			log_file.add(clocks.restore());
+			if (left-- <= 0)
+				break;
+		}
+		if ((display.pressed() & HidNpadButton_Plus) != 0)
+			power.press();
+		power.frame();
+		if (renderer != nullptr) {
+			if ((display.pressed() & HidNpadButton_Minus) != 0)
+				wants_log = !wants_log;
+			const bool log = wants_log || power.is_pressed() || renderer->pictures() == 0;
+			if (log != std::exchange(shows_log, log)) {
+				display.set_visible(log);
+				if (!log && !renderer->uncover())
+					shows_log = true;
+			}
+			if (touches)
+				touches->set_covered(shows_log);
+			const u64 now = armGetSystemTick();
+			if (now - counted >= 10 * armGetSystemTickFreq()) {
+				const auto count = renderer->pictures();
+				if (count != pictures)
+					log_file.add("pictures: " + std::to_string(count) + ", " +
+						std::to_string((count - pictures) / 10) +
+						" per second\n");
+				if (count != pictures)
+					log_file.add(use.describe());
+				else
+					(void)use.describe();
+				if (graphics_card != nullptr)
+					if (auto text = graphics_card->describe_vulkan(); text != vulkan_use) {
+						log_file.add(text + "\n");
+						vulkan_use = std::move(text);
+					}
+				if (sound_card != nullptr)
+					if (const auto heard = sound_card->take_use(); heard.pieces != 0 || heard.gaps != 0)
+						log_file.add("sound: " + std::to_string(heard.pieces / 100) + "." +
+							std::to_string(heard.pieces / 10 % 10) + " s, " +
+							std::to_string(heard.gaps) + " gaps\n");
+				if (touches) {
+					const auto touched = touches->take_use();
+					char text[100];
+					std::snprintf(text, sizeof(text), "touch: %.1f s, %.0f "
+						"samples per second\n", touched.seconds,
+						touched.samples / std::max(touched.seconds, 0.001));
+					if (touched.samples != 0)
+						log_file.add(text);
+				}
+				pictures = count;
+				counted = now;
+			}
+		}
+		if (const u64 now = armGetSystemTick();
+		    now - checked_clocks >= armGetSystemTickFreq() / 4) {
+			checked_clocks = now;
+			if (const std::string said = clocks.check(); !said.empty())
+				log_file.add(said);
+		}
+		if (const u64 now = armGetSystemTick();
+		    now - told_speed >= 30 * armGetSystemTickFreq()) {
+			told_speed = now;
+			tell_speed();
+			tell_network();
+			tell_battery();
+		}
+		if (!told_android_up && android_up.load(std::memory_order_relaxed)) {
+			told_android_up = true;
+			say("Android is up after %.1f s",
+				static_cast<double>(armGetSystemTick() - start) /
+					static_cast<double>(armGetSystemTickFreq()));
+			log_file.add(describe_card());
+			profile.start(guest_cpus);
+		}
+	}
+	touches.reset();
+	programs.reset();
+	const State how = state.load(std::memory_order_acquire);
+	if (started && how == State::ended)
+		pthread_join(thread, nullptr);
+	log_file.add(clocks.restore());
+	log_file.add(profile.finish("sdmc:/switch/ouncarium/cpu-profile.bin"));
+	ahead_code.finish();
+	display.set_help("");
+	display.set_visible(true);
+	if (open_program) {
+		say("done; press + to leave. Log: %s", path.c_str() + 5);
+		(void)wait_for(HidNpadButton_Plus);
+	}
+	if (how == State::ended) {
+		close_graphics();
+		/* Without a picture they are still there. */
+		network_card = nullptr;
+		sound_card = nullptr;
+		ouncarium::devices::remove_all();
+		close_internet();
+	}
+	log_file.close();
+	/* The kernel's threads never end after it gave up, so only the process
+	 * can. */
+	if (how != State::ended)
+		svcExitProcess();
+}
+
+} // namespace
+
+int main(int, char **)
+{
+	mkdir("sdmc:/switch", 0777);
+	/* With Android in it. */
+	if (!has_disk(directory) && has_disk(old_directory) && rename(old_directory, directory) != 0)
+		say("%s cannot be renamed: %s.", old_directory + 5, std::strerror(errno));
+	mkdir(directory, 0777);
+	if (!display.open()) {
+		log_file.open(std::string{directory} + "/linux-screen.txt");
+		log_file.add(display.take_report());
+		log_file.close();
+		return 0;
+	}
+	if (const Result romfs = romfsInit(); R_FAILED(romfs)) {
+		say("The program's own files cannot be read: %#x. Press + to leave.", romfs);
+		(void)wait_for(HidNpadButton_Plus);
+		display.close();
+		return 0;
+	}
+	guest_cpus = all_cpus();
+	/* This thread draws and reads the input, above the guest CPUs, and on the core of
+	 * the last. */
+	(void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2B);
+	(void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 5, u32{1} << 5);
+	if (const Choice *const chosen = choose(); chosen != nullptr)
+		run(*chosen);
+	romfsExit();
+	display.close();
+	return 0;
+}

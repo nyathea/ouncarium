@@ -1,0 +1,333 @@
+um: do not stop an mm's CPUs under the page-table lock
+
+ptep_set_access_flags() and ptep_clear_flush_young() invalidated the page in the host, which stops
+all CPUs of the mm and waits for them, with the page-table lock held: 6% of the CPU time after
+Android's start was spent waiting for that lock. Neither has to take a right away at once. The walk
+reads PTEs in groups for each hold of the lock, and an old page gets no right at all.
+
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -142,29 +142,6 @@
+ }
+ 
+ /*
+- * What the host needs to know of a present user PTE besides the PTE itself,
+- * from one VMA lookup under the page-table lock: the VMA's protection and
+- * whether the page is immutable.  Both stay zero for a kernel mapping, an
+- * absent PTE, and an address no VMA covers.
+- */
+-static void darwin_pte_facts(struct mm_struct *mm, unsigned long address,
+-			     pte_t pteval, unsigned int *vma_protection,
+-			     bool *immutable)
+-{
+-	struct vm_area_struct *vma;
+-
+-	*vma_protection = 0;
+-	*immutable = false;
+-	if (mm == &init_mm || !pte_present(pteval))
+-		return;
+-	vma = find_vma(mm, address);
+-	if (vma == NULL || vma->vm_start > address)
+-		return;
+-	*vma_protection = darwin_vma_protection(vma);
+-	*immutable = darwin_pte_immutable(vma, address, pteval);
+-}
+-
+-/*
+  * Add Darwin's guest bits to generic UML's host protection.  A kernel page
+  * keeps generic UML's host execute bit, which Darwin applies to a whole VM
+  * slot.  A user page takes both bits from its VMA, whose execute state is
+@@ -605,77 +582,142 @@
+ }
+ #endif
+ 
+-static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+-				   unsigned long end,
+-				   struct vm_ops *ops)
+-{
+-	pte_t *pte;
+-	int ret = 0;
+ #ifdef UML_HOST_DARWIN
+-	spinlock_t *ptl;
+-#else
+-	pte = pte_offset_kernel(pmd, addr);
+-#endif
+-#ifdef UML_HOST_DARWIN
+-	if (unlikely(ops->mm == &init_mm))
+-		return update_init_mm_pte_range(pmd, addr, end, ops);
++/* How many PTEs of a user mm one hold of the page-table lock reads. */
++#define DARWIN_PTE_SNAPSHOTS 32U
++
++struct darwin_pte_snapshot {
++	pte_t pte;
++	unsigned int vma_protection;
++	bool immutable;
++};
++
++/*
++ * Replay the user PTEs of one page-table page.  The page-table lock is held
++ * only while PTEs and what their VMAs say are read, never during a host call.
++ * It is taken for a group of pages and not for each one: sibling threads that
++ * walk the same 2 MiB otherwise spend more time handing the lock around than
++ * walking.  A PTE that changes after it was read is no different from one that
++ * changed after a hold of its own: the host rejects the batch by its epoch, or
++ * the change is more permissive and the next access replays it.
++ *
++ * The caller holds the mmap lock for reading, so a VMA found for one page still
++ * stands for the next ones.
++ */
++static int darwin_update_user_ptes(pmd_t *pmd, unsigned long addr,
++				   unsigned long end, struct vm_ops *ops)
++{
++	struct darwin_pte_snapshot snapshots[DARWIN_PTE_SNAPSHOTS];
++	struct vm_area_struct *vma = NULL;
++	int ret = 0;
++
+ 	/* A run never outlives this PMD's walk: a walk that stops early is
+ 	 * walked again from its start.
+ 	 */
+ 	ops->run_end = ops->run_start;
+-#endif
+ 	do {
+-#ifdef UML_HOST_DARWIN
+-		pte_t pteval;
+-		unsigned int vma_protection;
+-		bool immutable;
++		unsigned int count = min_t(unsigned long, DARWIN_PTE_SNAPSHOTS,
++					   (end - addr) >> PAGE_SHIFT);
++		unsigned int index;
++		spinlock_t *ptl;
++		pte_t *pte;
+ 
+-		/*
+-		 * UML's original shadow-TLB walker was uniprocessor-only.  Clearing
+-		 * _PAGE_NEEDSYNC after an unlocked host mapping operation can race a
+-		 * concurrent zap: the stale write resurrects a PTE after its rmap was
+-		 * removed.  Snapshot under the regular page-table lock and leave a
+-		 * user PTE untouched.  Darwin consumes the separately locked per-mm
+-		 * pending range, so it does not need this bit as a completion marker.
+-		 * A kernel PTE, which nothing zaps, loses the bit by compare and
+-		 * exchange once applied (darwin_init_mm_pte_applied()).
++		if (ops->budget != 0)
++			count = min(count, ops->budget);
++		/* Map and lock as one operation: the PMD can change while the
++		 * walk holds only mmap_read_lock(), and its page-table page and
++		 * split lock can go with it.
+ 		 */
+-		/*
+-		 * The PMD can change while the walk holds only mmap_read_lock().
+-		 * Deriving pte_lockptr() separately from the PTE therefore leaves a
+-		 * window where the page-table page (and its split lock) can
+-		 * disappear before spin_lock().  Map and lock as one operation so
+-		 * the generic retry check rejects a changed PMD.
+-		 *
+-		 * init_mm has no split PTE locks, and nothing frees or replaces its
+-		 * page tables, so retain the mm-wide lock there.
+-		 */
+-		if (ops->mm == &init_mm) {
+-			pte = pte_offset_kernel(pmd, addr);
+-			ptl = darwin_pte_lockptr(ops->mm, pmd);
+-			spin_lock(ptl);
+-		} else {
+-			pte = pte_offset_map_lock(ops->mm, pmd, addr, &ptl);
+-			if (!pte)
+-				return -EAGAIN;
++		pte = pte_offset_map_lock(ops->mm, pmd, addr, &ptl);
++		if (!pte)
++			return -EAGAIN;
++		for (index = 0; index < count; ++index) {
++			struct darwin_pte_snapshot *snapshot = &snapshots[index];
++			unsigned long page = addr + index * PAGE_SIZE;
++
++			snapshot->pte = ptep_get(pte + index);
++			snapshot->vma_protection = 0;
++			snapshot->immutable = false;
++			if (!pte_present(snapshot->pte))
++				continue;
++			if (!vma || page < vma->vm_start || page >= vma->vm_end) {
++				vma = find_vma(ops->mm, page);
++				if (vma && vma->vm_start > page)
++					vma = NULL;
++			}
++			if (!vma)
++				continue;
++			snapshot->vma_protection = darwin_vma_protection(vma);
++			snapshot->immutable =
++				darwin_pte_immutable(vma, page, snapshot->pte);
+ 		}
+-		pteval = ptep_get(pte);
+-		darwin_pte_facts(ops->mm, addr, pteval, &vma_protection,
+-				 &immutable);
+-		if (ops->mm == &init_mm)
+-			spin_unlock(ptl);
+-		else
+-			pte_unmap_unlock(pte, ptl);
++		pte_unmap_unlock(pte, ptl);
++
++		for (index = 0; index < count && !ret; ++index) {
++			const struct darwin_pte_snapshot *snapshot =
++				&snapshots[index];
++			pte_t pteval = snapshot->pte;
++
++			if (pte_present(pteval)) {
++				bool young = pte_young(pteval);
++				int prot = 0;
++				__u64 offset;
++				int fd = phys_mapping(pte_val(pteval) & PAGE_MASK,
++						      &offset);
++
++				if (young && pte_read(pteval))
++					prot |= UM_PROT_READ;
++				if (young && pte_dirty(pteval) && pte_write(pteval))
++					prot |= UM_PROT_WRITE;
++				/* Code of an old page that could still run would
++				 * never fault, so the page would stay old, and
++				 * unreadable for whoever checks its bytes.
++				 */
++				if (young && pte_exec(pteval))
++					prot |= UM_PROT_EXEC;
++				prot = darwin_guest_protection(ops->mm, prot,
++							       prot & UM_PROT_EXEC,
++							       snapshot->vma_protection,
++							       snapshot->immutable);
++				ret = darwin_queue_pte(ops, addr, prot, fd, offset);
++			} else {
++				ret = darwin_queue_pte(ops, addr, -1, -1, 0);
++			}
++			addr += PAGE_SIZE;
++			if (!ret && ops->budget != 0 && --ops->budget == 0) {
++				ops->resume = addr;
++				ret = UML_TLB_SYNC_BATCH_FULL;
++			}
++		}
++	} while (addr < end && !ret);
++	if (!ret || ret == UML_TLB_SYNC_BATCH_FULL) {
++		int sent = darwin_send_pte_run(ops);
++
++		if (sent)
++			ret = sent;
++	}
++	return ret;
++}
++#endif
++
++static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
++				   unsigned long end,
++				   struct vm_ops *ops)
++{
++#ifdef UML_HOST_DARWIN
++	if (unlikely(ops->mm == &init_mm))
++		return update_init_mm_pte_range(pmd, addr, end, ops);
++	return darwin_update_user_ptes(pmd, addr, end, ops);
+ #else
++	pte_t *pte;
++	int ret = 0;
++
++	pte = pte_offset_kernel(pmd, addr);
++	do {
+ 		pte_t pteval = ptep_get(pte);
+-#endif
+-#ifndef UML_HOST_DARWIN
++
+ 		if (!pte_needsync(pteval))
+ 			continue;
+-#else
+-		if (ops->mm == &init_mm && !pte_needsync(pteval))
+-			continue;
+-#endif
+ 
+ 		if (pte_present(pteval)) {
+ 			__u64 offset;
+@@ -695,58 +737,15 @@
+ 			prot = (r ? UM_PROT_READ : 0) |
+ 			       (w ? UM_PROT_WRITE : 0) |
+ 			       (x ? UM_PROT_EXEC : 0);
+-#ifdef UML_HOST_DARWIN
+-			prot = darwin_guest_protection(ops->mm, prot, x,
+-						       vma_protection,
+-						       immutable);
+-#endif
+-
+-#ifdef UML_HOST_DARWIN
+-			if (ops->mm != &init_mm)
+-				ret = darwin_queue_pte(ops, addr, prot, fd,
+-						       offset);
+-			else
+-#endif
+ 			ret = ops->mmap(ops->mm_idp, addr, PAGE_SIZE,
+ 					prot, fd, offset);
+-#ifdef UML_HOST_DARWIN
+-			/* Nothing ever faults on a kernel mapping that names
+-			 * the wrong page, so a failed map must not leave the
+-			 * previous backing live here.  Degrade to "not
+-			 * mapped", which the repair in segv() owns.
+-			 */
+-			if (unlikely(ret && ops->mm == &init_mm))
+-				(void)ops->unmap(ops->mm_idp, addr, PAGE_SIZE);
+-#endif
+-		}
+-#ifdef UML_HOST_DARWIN
+-		else if (ops->mm != &init_mm)
+-			ret = darwin_queue_pte(ops, addr, -1, -1, 0);
+-#endif
+-		else
++		} else
+ 			ret = ops->unmap(ops->mm_idp, addr, PAGE_SIZE);
+-
+-#ifdef UML_HOST_DARWIN
+-		/* init_mm's page tables are never freed, so its PTE pointer
+-		 * outlives the lock. */
+-		if (!ret && ops->mm == &init_mm)
+-			darwin_init_mm_pte_applied(pte, pteval);
+-		if (!ret && ops->budget != 0 && --ops->budget == 0) {
+-			ops->resume = addr + PAGE_SIZE;
+-			ret = UML_TLB_SYNC_BATCH_FULL;
+-		}
+-	} while (addr += PAGE_SIZE, ((addr < end) && !ret));
+-	if (ops->mm != &init_mm && (!ret || ret == UML_TLB_SYNC_BATCH_FULL)) {
+-		int sent = darwin_send_pte_run(ops);
+ 
+-		if (sent)
+-			ret = sent;
+-	}
+-#else
+ 		*pte = pte_mkuptodate(*pte);
+ 	} while (pte++, addr += PAGE_SIZE, ((addr < end) && !ret));
+-#endif
+ 	return ret;
++#endif
+ }
+ 
+ static inline int update_pmd_range(pud_t *pud, unsigned long addr,
+--- a/arch/um/include/asm/pgtable.h
++++ b/arch/um/include/asm/pgtable.h
+@@ -362,7 +362,29 @@
+ {
+ 	return !((pte_val(pte_a) ^ pte_val(pte_b)) & ~_PAGE_NEEDSYNC);
+ }
++
++#ifdef UML_HOST_DARWIN
++/*
++ * An invalidation stops every CPU that runs the mm and waits for them, and
++ * these two callers hold the page-table lock, so all who need that lock wait
++ * as well.  Neither takes away a right that has to be gone at once.
++ *
++ * ptep_set_access_flags() only grants more.  A CPU with the old rights faults
++ * and replays the PTE; set_ptes() has queued it, and the replay replaces what
++ * the host has with no page-table lock held.
++ */
++#define flush_tlb_fix_spurious_fault(vma, address, ptep) do { } while (0)
+ 
++/*
++ * A page that is no longer young keeps its rights until the next replay of the
++ * mm, which set_pte_at() has queued.  Until then a use of it goes unnoticed;
++ * unmapping the page still invalidates it first.
++ */
++#define __HAVE_ARCH_PTEP_CLEAR_YOUNG_FLUSH
++#define ptep_clear_flush_young(vma, address, ptep) \
++	ptep_test_and_clear_young(vma, address, ptep)
++#endif
++
+ #define __virt_to_page(virt) phys_to_page(__pa(virt))
+ #define virt_to_page(addr) __virt_to_page((const unsigned long) addr)
+ 

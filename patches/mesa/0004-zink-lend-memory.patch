@@ -1,0 +1,67 @@
+diff --git a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
+index e22a0b2..76547e7 100644
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -1166,7 +1166,8 @@ allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
+             continue;
+ 
+          mai.memoryTypeIndex = screen->heap_map[heap][i];
+-         obj->bo = zink_bo(zink_bo_create(screen, reqs->size, alignment, heap, mai.pNext ? ZINK_ALLOC_NO_SUBALLOC : 0, mai.memoryTypeIndex, mai.pNext));
++         obj->bo = zink_bo(zink_bo_create(screen, reqs->size, alignment, heap, mai.pNext || (templ->flags & ZINK_RESOURCE_FLAG_LEND) ? ZINK_ALLOC_NO_SUBALLOC : 0,
++                                       mai.memoryTypeIndex, mai.pNext));
+       }
+ 
+       if (obj->bo || heap != ZINK_HEAP_DEVICE_LOCAL_VISIBLE)
+@@ -1698,7 +1699,8 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
+       assert(num_dmabuf_planes <= 4);
+    }
+ 
+-   alloc_info->need_dedicated = get_image_memory_requirement(screen, obj, num_planes, &reqs);
++   alloc_info->need_dedicated = get_image_memory_requirement(screen, obj, num_planes, &reqs) &&
++                                !(templ->flags & ZINK_RESOURCE_FLAG_LEND);
+    if (templ->usage == PIPE_USAGE_STAGING && ici.tiling == VK_IMAGE_TILING_LINEAR)
+       alloc_info->flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    else
+@@ -3462,6 +3464,18 @@ zink_resource_object_init_storage(struct zink_context *ctx, struct zink_resource
+    return resource_object_add_bind(ctx, res, PIPE_BIND_SHADER_IMAGE);
+ }
+ 
++bool
++zink_resource_lend(struct pipe_resource *pres, uint64_t *memory, unsigned *memory_type, uint64_t *size)
++{
++   struct zink_resource *res = zink_resource(pres);
++   if (!(pres->flags & ZINK_RESOURCE_FLAG_LEND) || !res->obj->bo->mem || res->obj->offset)
++      return false;
++   *memory = (uint64_t)(uintptr_t)zink_bo_get_mem(res->obj->bo);
++   *memory_type = res->obj->bo->base.placement;
++   *size = zink_bo_get_size(res->obj->bo);
++   return true;
++}
++
+ bool
+ zink_resource_object_init_mutable(struct zink_context *ctx, struct zink_resource *res)
+ {
+diff --git a/src/gallium/drivers/zink/zink_resource.h b/src/gallium/drivers/zink/zink_resource.h
+index e6baa54..c75b005 100644
+--- a/src/gallium/drivers/zink/zink_resource.h
++++ b/src/gallium/drivers/zink/zink_resource.h
+@@ -30,6 +30,8 @@
+ #define ZINK_MAP_QBO (PIPE_MAP_DRV_PRV << 1)
+ #define ZINK_BIND_DESCRIPTOR (1u << 27)
+ #define ZINK_BIND_MUTABLE (1u << 28)
++/* The memory is for nothing else, and other VkDevices of this process use it too. */
++#define ZINK_RESOURCE_FLAG_LEND PIPE_RESOURCE_FLAG_FRONTEND_PRIV
+ #define ZINK_BIND_DMABUF (1u << 29)
+ #define ZINK_BIND_TRANSIENT (1u << 30) //transient fb attachment
+ #define ZINK_BIND_VIDEO (1u << 31)
+@@ -233,6 +235,10 @@ zink_resource_disable_unordered(struct zink_resource *res, bool disable_write)
+       zink_resource_disable_unordered_write(res);
+ }
+ 
++/* Memory of a resource made with ZINK_RESOURCE_FLAG_LEND. */
++bool
++zink_resource_lend(struct pipe_resource *pres, uint64_t *memory, unsigned *memory_type, uint64_t *size);
++
+ #ifdef __cplusplus
+ }
+ #endif

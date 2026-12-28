@@ -1,0 +1,199 @@
+diff --git a/darwin/cpu/arm64/jit/jit_arena.cpp b/darwin/cpu/arm64/jit/jit_arena.cpp
+index 22a29d95f..e31dd9739 100644
+--- a/darwin/cpu/arm64/jit/jit_arena.cpp
++++ b/darwin/cpu/arm64/jit/jit_arena.cpp
+@@ -320,6 +320,10 @@ bool ExecutableArena::patch_word(void *address, std::uint32_t word,
+ 	const auto offset = static_cast<std::size_t>(at - start);
+ 	if ((offset & 3U) != 0 || offset > used_ || used_ - offset < sizeof(word))
+ 		return false;
++	/* It has been handed over already, if not made visible yet. */
++	if (__atomic_load_n(reinterpret_cast<std::uint32_t *>(writable_ + offset),
++			__ATOMIC_RELAXED) == word)
++		return true;
+ 	jit_memory::set_writable(true);
+ 	__atomic_store_n(reinterpret_cast<std::uint32_t *>(writable_ + offset),
+ 			 word, __ATOMIC_RELAXED);
+diff --git a/darwin/cpu/arm64/jit/jit_cache.hpp b/darwin/cpu/arm64/jit/jit_cache.hpp
+index 2cf5f02f6..518a31106 100644
+--- a/darwin/cpu/arm64/jit/jit_cache.hpp
++++ b/darwin/cpu/arm64/jit/jit_cache.hpp
+@@ -45,6 +45,8 @@ struct CompiledBlock final {
+    * at most twice maximum_block_instructions. For A64 and A32 it is
+    * instruction_count. */
+   std::uint8_t saved_units{};
++  /* When the block's code can run (host/port/code_publisher.hpp). */
++  std::uint64_t ticket{};
+ };
+ 
+ struct CacheSet final {
+diff --git a/darwin/cpu/arm64/jit/jit_cache_geometry.cpp b/darwin/cpu/arm64/jit/jit_cache_geometry.cpp
+index 5a74866c5..ef8d6a9af 100644
+--- a/darwin/cpu/arm64/jit/jit_cache_geometry.cpp
++++ b/darwin/cpu/arm64/jit/jit_cache_geometry.cpp
+@@ -45,8 +45,13 @@ constexpr unsigned default_executors = 1;
+  * cache had when each set carried a fixed record of 1 KiB.
+  */
+ constexpr std::size_t share_denominator = 100;
+-constexpr std::size_t lookup_share = 13;
+-constexpr std::size_t arena_share = 45;
++/* ouncarium: upstream gives the lookup table 13 parts, for blocks of 200 bytes
++ * and more, and one address space. The many processes of Android then lose two
++ * translations of five to the table's full sets while the arena is half empty.
++ * Only the arena is scarce here (runtime/jit_cache.cpp), so the table is as
++ * large as what the arena can hold. */
++constexpr std::size_t lookup_share = 45;
++constexpr std::size_t arena_share = 30;
+ constexpr std::size_t tracked_store_share = 8;
+ 
+ constexpr std::size_t minimum_cache_sets = 1;
+diff --git a/darwin/cpu/arm64/jit/jit_executor.hpp b/darwin/cpu/arm64/jit/jit_executor.hpp
+index 0e0ab1cbf..ecf537299 100644
+--- a/darwin/cpu/arm64/jit/jit_executor.hpp
++++ b/darwin/cpu/arm64/jit/jit_executor.hpp
+@@ -260,6 +260,13 @@ public:
+ 	{
+ 		return cpu.jit_reservation.renew;
+ 	}
++	/* What becomes of new code that cannot run yet (host/port/
++	 * code_publisher.hpp): `waits` has the caller of run_block wait, and
++	 * `leaves` returns at once, with nothing executed and code_left() set.
++	 * With `never`, code is made to run as it is stored. */
++	enum class NewCode : std::uint8_t { never, waits, leaves };
++	void set_new_code(NewCode mode) noexcept;
++	[[nodiscard]] bool code_left() const noexcept;
+ 	/* While set, every run_block retires at most one guest instruction. */
+ 	void set_single_step(bool enabled) noexcept;
+ 	[[nodiscard]] std::uint64_t fault_address() const noexcept;
+diff --git a/darwin/cpu/arm64/jit/jit_executor_execution.cpp b/darwin/cpu/arm64/jit/jit_executor_execution.cpp
+index 98b09f378..e8b6f9509 100644
+--- a/darwin/cpu/arm64/jit/jit_executor_execution.cpp
++++ b/darwin/cpu/arm64/jit/jit_executor_execution.cpp
+@@ -214,10 +214,15 @@ template <bool Aot>
+     CpuState &cpu, StaticGuestMemory &memory, unsigned long generation,
+     std::uint64_t code_changes, std::uint64_t block_key,
+     const ThreadCells &cells, bool one_block, std::size_t &executed) {
++  const ouncarium::code::Later later{
++      new_code_ == JitExecutor::NewCode::never ? nullptr : &code_account_};
++  executed = 0;
+   v2_prepare_dispatch(generation, code_changes);
+   if (auto *block = find(generation, code_changes, block_key, memory)) {
+     if (!block->v2) [[unlikely]]
+       return Event::fatal;
++    if (!v2_unit_dead(*block) && leave_new_code(*block)) [[unlikely]]
++      return Event::continued;
+     if (!v2_unit_dead(*block))
+       return run_v2_block(cpu, memory, cells, *block, generation, code_changes,
+                           block_key, one_block, executed);
+@@ -260,6 +265,8 @@ template <bool Aot>
+   measurement_.publish_v2_request(jit_measurement_ticks() - compile_start,
+                                   parts, work);
+ #endif
++  if (placement.block != nullptr && leave_new_code(*placement.block))
++    return Event::continued;
+   if (placement.block != nullptr)
+     return run_v2_block(cpu, memory, cells, *placement.block, generation,
+                         code_changes, block_key, one_block, executed);
+diff --git a/darwin/cpu/arm64/jit/jit_executor_internal.hpp b/darwin/cpu/arm64/jit/jit_executor_internal.hpp
+index cf67bd136..01e0d43f5 100644
+--- a/darwin/cpu/arm64/jit/jit_executor_internal.hpp
++++ b/darwin/cpu/arm64/jit/jit_executor_internal.hpp
+@@ -9,6 +9,7 @@
+ #include "jit_measurement.hpp"
+ #include "jit_publication.hpp"
+ #include "jit_runtime_contract.hpp"
++#include "host/port/code_publisher.hpp"
+ #include "platform/jit_link_figures.hpp"
+ #include "uml_darwin_static_mmu.h"
+ 
+@@ -76,6 +77,20 @@ public:
+   );
+   ~Implementation();
+ 
++  void set_new_code(JitExecutor::NewCode mode) noexcept {
++    new_code_ = mode;
++    code_left_ = false;
++  }
++  [[nodiscard]] bool code_left() const noexcept { return code_left_; }
++  /* Whether the caller of run_block runs something else until the block's code
++   * is there. */
++  [[nodiscard]] bool leave_new_code(const CompiledBlock &block) noexcept {
++    if (new_code_ != JitExecutor::NewCode::leaves ||
++        ouncarium::code::ready(code_account_, block.ticket)) [[likely]]
++      return false;
++    code_left_ = true;
++    return true;
++  }
+   [[nodiscard]] bool begin_execution(unsigned long generation,
+                                      std::uint64_t guest_pc);
+   void end_execution() noexcept;
+@@ -646,6 +661,10 @@ private:
+   std::uint8_t v2_vectors_warm_{};
+   /* The dispatches after a unit that held the vectors that keep them loaded. */
+   static constexpr std::uint8_t v2_vector_window = 16;
++  /* New code that is on its way (host/port/code_publisher.hpp). */
++  ouncarium::code::Account code_account_{};
++  JitExecutor::NewCode new_code_{};
++  bool code_left_{};
+ #if UML_JIT_MEASUREMENT
+   /* The counters of a phone measurement build (jit_measurement.hpp). */
+   JitMeasurement measurement_{};
+diff --git a/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp b/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp
+index fa8523d66..8cd2597b4 100644
+--- a/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp
++++ b/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp
+@@ -294,6 +294,15 @@ JitExecutor::JitExecutor(JitExecutorOptions options,
+ 
+ JitExecutor::~JitExecutor() = default;
+ 
++void JitExecutor::set_new_code(NewCode mode) noexcept {
++  if (implementation_ != nullptr)
++    implementation_->set_new_code(mode);
++}
++
++bool JitExecutor::code_left() const noexcept {
++  return implementation_ != nullptr && implementation_->code_left();
++}
++
+ bool JitExecutor::begin_execution(unsigned long generation,
+                                   std::uint64_t guest_pc) {
+   return implementation_ != nullptr &&
+diff --git a/darwin/cpu/arm64/jit/jit_executor_v2.cpp b/darwin/cpu/arm64/jit/jit_executor_v2.cpp
+index bf6eade23..0dbde89a4 100644
+--- a/darwin/cpu/arm64/jit/jit_executor_v2.cpp
++++ b/darwin/cpu/arm64/jit/jit_executor_v2.cpp
+@@ -390,6 +390,7 @@ JitExecutor::Implementation::compile_v2_block(
+       unit.uses_fp_environment(), false);
+   /* The block names its unit by the number the table gave it. */
+   block.v2 = true;
++  block.ticket = code_account_.last;
+   return {&block, span.decoder_miss ? V2Status::decoder_miss
+                                     : V2Status::ready};
+ }
+@@ -806,6 +807,8 @@ void JitExecutor::Implementation::prepare_v2_fp_state(CpuState &cpu,
+ #endif
+   const auto *code = reinterpret_cast<const void *>(callable_address(
+       reinterpret_cast<const void *>(block.function)));
++  ouncarium::code::settle(
++      code_account_, std::max(block.ticket, code_account_.barrier));
+   prepare_v2_fp_state(cpu, block);
+ #if UML_JIT_RUNTIME_DIAGNOSTICS
+   cache_validation_diagnostics_.v2_dispatch_flags = v2_context_->flags;
+@@ -1045,6 +1048,7 @@ JitExecutor::Implementation::place_v2_single(
+   block.accesses_fp_state = unit.uses_vectors();
+   block.native_fp = unit.uses_fp_environment();
+   block.v2 = true;
++  block.ticket = code_account_.last;
+   return span.decoder_miss ? V2Status::decoder_miss : V2Status::ready;
+ }
+ 
+@@ -1233,6 +1237,10 @@ void JitExecutor::Implementation::note_v2_status(V2Status status) noexcept {
+        * the dispatch's next unit is the dispatcher's. */
+       const auto placement = v2_tracked_unit(cpu, memory, generation,
+                                              code_changes, block_key);
++      if (placement.block != nullptr && leave_new_code(*placement.block)) {
++        executed = 0;
++        return Event::continued;
++      }
+       if (placement.block != nullptr) {
+         event = enter_v2_unit(cpu, *placement.block, generation, code_changes, one_block,
+                               false, executed);

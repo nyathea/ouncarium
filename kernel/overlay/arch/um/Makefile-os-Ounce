@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-2.0
+
+# The host is a program that runs the kernel in its own address space and is
+# either a Linux test program or a Nintendo Switch 2 one. No C library's types
+# or numbers are used here: arch/um/os-Ounce/include has the few declarations
+# that host objects need, with Linux's numbers, and every service comes from
+# the functions of uml_ounce_host.h, which the program provides by name. One
+# kernel image therefore runs on both.
+OUNCE_INCLUDE := $(srctree)/arch/um/os-Ounce/include
+
+# The software MMU and in-process execution are the ones Kernarium made for
+# Darwin, and are selected by the same symbol.
+USER_CFLAGS += --target=aarch64-unknown-linux-gnu -ffixed-x18 -U__linux__ \
+	-DUML_HOST_OUNCE -nostdinc -isystem $(OUNCE_INCLUDE) \
+	-I$(srctree)/arch/um/os-Ounce/host \
+	-I$(srctree)/arch/um/os-Darwin \
+	-idirafter $(objtree)/arch/arm64/include/generated/uapi \
+	-idirafter $(srctree)/arch/arm64/include/uapi \
+	-idirafter $(srctree)/include/uapi
+KBUILD_CFLAGS += -ffixed-x18 -DUML_HOST_DARWIN -DUML_HOST_OUNCE
+KBUILD_CPPFLAGS += -DUML_HOST_DARWIN -DUML_HOST_OUNCE
+DEV_NULL_PATH = \"/dev/null\"
+UML_LDLIBS :=
+
+export UML_LDLIBS

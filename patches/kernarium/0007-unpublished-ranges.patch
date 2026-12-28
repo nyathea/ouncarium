@@ -1,0 +1,28 @@
+mmu: a range nobody published needs no stop
+
+unmap() stopped every vCPU of a generation even when it held no page of the range. Theirs are
+positive-only translations, so only batches in flight have to be rejected.
+
+--- a/darwin/memory/mmu/address_space.cpp
++++ b/darwin/memory/mmu/address_space.cpp
+@@ -985,6 +985,20 @@
+ 		auto state = state_for(generation);
+ 		UML_MEMORY_ALLOCATION_CHECKPOINT(
+ 			testing::AllocationSite::immediate_change);
++		{
++			/* Nothing of the range is published: no vCPU can hold a
++			 * translation of it, as theirs are positive only, so none has to
++			 * stop. Only batches that may still publish it must be rejected. */
++			std::lock_guard lock{state->mappings_mutex};
++			if (state->retired.load(std::memory_order_acquire))
++				return 0;
++			if (!state->fill_index.scan(address, address + length,
++				    [](std::uint64_t, std::uintptr_t) { return true; })) {
++				state->invalidation_epoch.fetch_add(
++					1, std::memory_order_release);
++				return 0;
++			}
++		}
+ 		ExecutionQuiesce quiesce{state, generation};
+ 		std::lock_guard lock{state->mappings_mutex};
+ 		/* Retired by a destroy() since the state was taken: see map(). */

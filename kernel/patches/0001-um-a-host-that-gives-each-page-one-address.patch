@@ -1,0 +1,673 @@
+diff --git a/arch/arm64/Makefile.um b/arch/arm64/Makefile.um
+index 77705ea..b862974 100644
+--- a/arch/arm64/Makefile.um
++++ b/arch/arm64/Makefile.um
+@@ -46,3 +46,8 @@ LINK-y += --target=aarch64-unknown-linux-gnu -nostdlib -shared -fuse-ld=lld \
+ 	-Wl,-Bsymbolic,-z,notext -Wl,--unresolved-symbols=ignore-all \
+ 	-Wl,-e,main
+ endif
++ifeq ($(UML_HOST_OS),Ounce)
++LINK-y += --target=aarch64-unknown-linux-gnu -nostdlib -shared --ld-path=$(OUNCE_LD) \
++	-Wl,-Bsymbolic,-z,notext -Wl,--unresolved-symbols=ignore-all \
++	-Wl,-e,main
++endif
+diff --git a/arch/arm64/um/delay.c b/arch/arm64/um/delay.c
+index d4648ec..0f4a152 100644
+--- a/arch/arm64/um/delay.c
++++ b/arch/arm64/um/delay.c
+@@ -4,11 +4,33 @@
+ #include <linux/export.h>
+ #include <linux/kernel.h>
+ 
++#ifdef UML_HOST_OUNCE
++#include <os.h>
++
++/*
++ * A loop is a nanosecond of the host's clock. Calibration would wait for a
++ * timer interrupt, and none arrives in kernel code that does not poll.
++ */
++unsigned long calibrate_delay_is_known(void)
++{
++	return NSEC_PER_SEC / HZ;
++}
++
++void __delay(unsigned long loops)
++{
++	long long end = os_nsecs() + loops;
++
++	do
++		asm volatile("yield" : : : "memory");
++	while (os_nsecs() < end);
++}
++#else
+ void __delay(unsigned long loops)
+ {
+ 	while (loops--)
+ 		asm volatile("yield" : : : "memory");
+ }
++#endif
+ EXPORT_SYMBOL(__delay);
+ 
+ void __const_udelay(unsigned long xloops)
+diff --git a/arch/um/Kconfig b/arch/um/Kconfig
+index 119ac6f..d5a3417 100644
+--- a/arch/um/Kconfig
++++ b/arch/um/Kconfig
+@@ -47,6 +47,10 @@ config UML
+ 	select SPARSE_IRQ
+ 	select MMU_GATHER_RCU_TABLE_FREE
+ 
++config UML_HOST_OUNCE
++	def_bool $(success,test "$(UML_HOST_OS)" = Ounce)
++	select LINEAR_VMALLOC
++
+ config MMU
+ 	bool
+ 	default y
+diff --git a/arch/um/Makefile b/arch/um/Makefile
+index 396a520..6edd522 100644
+--- a/arch/um/Makefile
++++ b/arch/um/Makefile
+@@ -153,7 +153,7 @@ export LDS_ELF_FORMAT := $(ELF_FORMAT)
+ # The wrappers will select whether using "malloc" or the kernel allocator.
+ # Darwin host objects live in the embedded ELF and use libSystem allocation;
+ # wrapping them would require crossing the ELF/Mach-O ABI with variadic state.
+-ifeq ($(UML_HOST_OS),Darwin)
++ifneq ($(filter Darwin Ounce,$(UML_HOST_OS)),)
+ LINK_WRAPS :=
+ else
+ LINK_WRAPS = -Wl,--wrap,malloc -Wl,--wrap,free -Wl,--wrap,calloc
+diff --git a/arch/um/include/asm/common.lds.S b/arch/um/include/asm/common.lds.S
+index 4d3abc3..5a0d73c 100644
+--- a/arch/um/include/asm/common.lds.S
++++ b/arch/um/include/asm/common.lds.S
+@@ -85,7 +85,9 @@
+   .altinstr_replacement : { *(.altinstr_replacement) }
+   /* .exit.text is discard at runtime, not link time, to deal with references
+      from .altinstructions and .eh_frame */
++#ifndef UML_HOST_OUNCE		/* with the other code, in dyn.lds.S */
+   .exit.text : { EXIT_TEXT }
++#endif
+   . = ALIGN(0x4000);
+   .exit.data : { *(.exit.data) }
+ 
+diff --git a/arch/um/include/asm/pgtable.h b/arch/um/include/asm/pgtable.h
+index 29228c4..a2fb557 100644
+--- a/arch/um/include/asm/pgtable.h
++++ b/arch/um/include/asm/pgtable.h
+@@ -49,6 +49,14 @@ extern unsigned long *empty_zero_page;
+ 
+ extern unsigned long end_iomem;
+ 
++#ifdef UML_HOST_OUNCE
++/* The top of guest RAM; see CONFIG_LINEAR_VMALLOC. */
++extern unsigned long start_vm;
++extern unsigned long end_vm;
++extern unsigned long host_task_size;
++#define VMALLOC_START	start_vm
++#define VMALLOC_END	end_vm
++#else
+ #define VMALLOC_OFFSET	(__va_space)
+ #define VMALLOC_START ((end_iomem + VMALLOC_OFFSET) & ~(VMALLOC_OFFSET-1))
+ #ifdef UML_HOST_DARWIN
+@@ -57,6 +65,7 @@ extern unsigned long host_task_size;
+ #else
+ #define VMALLOC_END	(TASK_SIZE-2*PAGE_SIZE)
+ #endif
++#endif
+ #define MODULES_VADDR	VMALLOC_START
+ #define MODULES_END	VMALLOC_END
+ 
+diff --git a/arch/um/include/asm/uaccess.h b/arch/um/include/asm/uaccess.h
+index ea3f62f..5775e37 100644
+--- a/arch/um/include/asm/uaccess.h
++++ b/arch/um/include/asm/uaccess.h
+@@ -74,6 +74,39 @@ static inline int __access_ok(const void __user *ptr, unsigned long size)
+ 		 __access_ok_vsyscall(addr, size));
+ }
+ 
++#ifdef UML_HOST_OUNCE
++/*
++ * A fault of the kernel's own ends the program, so an address is checked
++ * instead: the kernel's memory is its image and RAM, one block that is mapped
++ * throughout.
++ */
++extern unsigned long uml_physmem;
++extern unsigned long high_physmem;
++
++static inline bool ounce_kernel_range(const void *address, unsigned long size)
++{
++	unsigned long start = (unsigned long)address;
++
++	return start >= uml_physmem && start < high_physmem &&
++	       size <= high_physmem - start;
++}
++
++#define __get_kernel_nofault(dst, src, type, err_label)			\
++do {									\
++	if (!ounce_kernel_range(src, sizeof(type))) {			\
++		*((type *)dst) = (type) 0;				\
++		goto err_label;						\
++	}								\
++	*((type *)dst) = get_unaligned((type *)(src));			\
++} while (0)
++
++#define __put_kernel_nofault(dst, src, type, err_label)			\
++do {									\
++	if (!ounce_kernel_range(dst, sizeof(type)))			\
++		goto err_label;						\
++	put_unaligned(*((type *)src), (type *)(dst));			\
++} while (0)
++#else
+ #define __get_kernel_nofault(dst, src, type, err_label)			\
+ do {									\
+ 	int __faulted;							\
+@@ -99,5 +132,6 @@ do {									\
+ 	barrier();							\
+ 	current->thread.segv_continue = NULL;				\
+ } while (0)
++#endif
+ 
+ #endif
+diff --git a/arch/um/include/asm/vmalloc.h b/arch/um/include/asm/vmalloc.h
+index d366f2f..89c1b1b 100644
+--- a/arch/um/include/asm/vmalloc.h
++++ b/arch/um/include/asm/vmalloc.h
+@@ -1,7 +1,7 @@
+ #ifndef _ASM_UM_VMALLOC_H
+ #define _ASM_UM_VMALLOC_H
+ 
+-#ifdef UML_HOST_DARWIN
++#if defined(UML_HOST_DARWIN) && !defined(UML_HOST_OUNCE)
+ /*
+  * A 16 KiB Darwin host page backs four 4 KiB guest pages. The host maps a
+  * kernel slot as one shared page only when it covers one aligned group of
+diff --git a/arch/um/kernel/dyn.lds.S b/arch/um/kernel/dyn.lds.S
+index 21cb40a..72532cf 100644
+--- a/arch/um/kernel/dyn.lds.S
++++ b/arch/um/kernel/dyn.lds.S
+@@ -30,6 +30,11 @@ SECTIONS
+ #endif
+   _text = .;
+   INIT_TEXT_SECTION(PAGE_SIZE)
++#ifdef UML_HOST_OUNCE
++  /* The host maps code executable and data writable, never both, so all code
++   * comes before _sdata. */
++  .exit.text : { EXIT_TEXT }
++#endif
+ 
+ #ifdef UML_HOST_DARWIN
+   . = ALIGN(0x4000);
+diff --git a/arch/um/kernel/ksyms.c b/arch/um/kernel/ksyms.c
+index c6bc88b..c0e4001 100644
+--- a/arch/um/kernel/ksyms.c
++++ b/arch/um/kernel/ksyms.c
+@@ -9,6 +9,7 @@
+ EXPORT_SYMBOL(um_get_signals);
+ EXPORT_SYMBOL(um_set_signals);
+ 
++#ifndef UML_HOST_OUNCE
+ EXPORT_SYMBOL(os_stat_fd);
+ EXPORT_SYMBOL(os_stat_file);
+ EXPORT_SYMBOL(os_access);
+@@ -38,6 +39,7 @@ EXPORT_SYMBOL(os_minor);
+ EXPORT_SYMBOL(os_makedev);
+ EXPORT_SYMBOL(os_eventfd);
+ EXPORT_SYMBOL(os_sendmsg_fds);
++#endif
+ 
+ EXPORT_SYMBOL(add_sigio_fd);
+ EXPORT_SYMBOL(ignore_sigio_fd);
+diff --git a/arch/um/kernel/physmem.c b/arch/um/kernel/physmem.c
+index c28e9f4..52fdb0c 100644
+--- a/arch/um/kernel/physmem.c
++++ b/arch/um/kernel/physmem.c
+@@ -341,6 +341,9 @@ void __init setup_physmem(unsigned long start, unsigned long reserve_end,
+ 
+ 	memblock_add(__pa(start), len);
+ 	memblock_reserve(__pa(start), reserve);
++#ifdef UML_HOST_OUNCE
++	memblock_reserve(__pa(start_vm), end_vm - start_vm);
++#endif
+ 
+ 	min_low_pfn = PFN_UP(__pa(reserve_end));
+ 	max_low_pfn = min_low_pfn + (map_size >> PAGE_SHIFT);
+diff --git a/arch/um/kernel/skas/Makefile b/arch/um/kernel/skas/Makefile
+index 4fabff5..4e9ec17 100644
+--- a/arch/um/kernel/skas/Makefile
++++ b/arch/um/kernel/skas/Makefile
+@@ -3,7 +3,7 @@
+ # Copyright (C) 2002 - 2007 Jeff Dike (jdike@{addtoit,linux.intel}.com)
+ #
+ 
+-ifeq ($(UML_HOST_OS),Darwin)
++ifneq ($(filter Darwin Ounce,$(UML_HOST_OS)),)
+ obj-y := mmu_darwin.o process.o syscall.o uaccess.o
+ else
+ obj-y := stub.o mmu.o process.o syscall.o uaccess.o \
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index d0a1b2d..45a3cf2 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -6,6 +6,7 @@
+ #include <linux/fs.h>
+ #include <linux/magic.h>
+ #include <linux/mm.h>
++#include <linux/vmalloc.h>
+ #include <linux/module.h>
+ #include <linux/pagemap.h>
+ #include <linux/sched/signal.h>
+@@ -492,6 +493,10 @@ void flush_kernel_vmap_range(void *vaddr, int size)
+ {
+ 	if (size <= 0 || !is_vmalloc_or_module_addr(vaddr))
+ 		return;
++#ifdef UML_HOST_OUNCE
++	vmap_shadow_sync(vaddr, size, true);
++	return;
++#endif
+ 	darwin_flush_private_slots((unsigned long)vaddr,
+ 				   (unsigned long)vaddr + size);
+ }
+@@ -504,6 +509,10 @@ void invalidate_kernel_vmap_range(void *vaddr, int size)
+ 
+ 	if (size <= 0 || !is_vmalloc_or_module_addr(vaddr))
+ 		return;
++#ifdef UML_HOST_OUNCE
++	vmap_shadow_sync(vaddr, size, false);
++	return;
++#endif
+ 	for (; page < end; page += PAGE_SIZE)
+ 		if (darwin_kernel_slot_private(page &
+ 					       ~(DARWIN_HOST_PAGE_SIZE - 1)))
+@@ -521,6 +530,9 @@ EXPORT_SYMBOL(invalidate_kernel_vmap_range);
+  */
+ void flush_cache_vunmap(unsigned long start, unsigned long end)
+ {
++#ifdef UML_HOST_OUNCE
++	return;
++#endif
+ 	darwin_flush_private_slots(start, end);
+ 	flush_tlb_kernel_range(start, end);
+ }
+@@ -1124,6 +1136,15 @@ static bool init_mm_tlb_nested;
+ 
+ static noinline int um_tlb_sync_init_mm(void)
+ {
++#ifdef UML_HOST_OUNCE
++	unsigned long flags;
++
++	/* Each page of the kernel has one address, where it always is. */
++	spin_lock_irqsave(&init_mm.context.sync_tlb_lock, flags);
++	init_mm.context.sync_tlb_range_count = 0;
++	spin_unlock_irqrestore(&init_mm.context.sync_tlb_lock, flags);
++	return 0;
++#else
+ 	unsigned int round;
+ 	int ret;
+ 
+@@ -1154,6 +1175,7 @@ static noinline int um_tlb_sync_init_mm(void)
+ 	WRITE_ONCE(init_mm_tlb_owner, NULL);
+ 	mutex_unlock(&init_mm.context.turnstile);
+ 	return ret;
++#endif
+ }
+ #endif
+ 
+diff --git a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
+index a350b79..4ed367b 100644
+--- a/arch/um/kernel/um_arch.c
++++ b/arch/um/kernel/um_arch.c
+@@ -448,6 +448,10 @@ static unsigned long __init darwin_native_auxiliary_size(
+ {
+ 	unsigned long size = PAGE_ALIGN(memory);
+ 
++#ifdef UML_HOST_OUNCE
++	/* vmalloc() is inside RAM. Only the stubs' addresses follow it. */
++	return STUB_SIZE;
++#endif
+ 	if (size < UML_DARWIN_NATIVE_AUXILIARY_MINIMUM)
+ 		size = UML_DARWIN_NATIVE_AUXILIARY_MINIMUM;
+ 	/*
+@@ -592,7 +596,7 @@ int __init __no_stack_protector linux_main(int argc, char **argv, char **envp)
+ 
+ 	setup_machinename(init_utsname()->machine);
+ 
+-#ifdef UML_HOST_DARWIN
++#if defined(UML_HOST_DARWIN) && !defined(UML_HOST_OUNCE)
+ 	/*
+ 	 * Reserve a bounded, guarded GPA aperture for negotiated vhost-user
+ 	 * shared-memory regions. It consumes address space, not guest RAM.
+@@ -606,6 +610,9 @@ int __init __no_stack_protector linux_main(int argc, char **argv, char **envp)
+ 	max_physmem = TASK_SIZE - uml_physmem - iomem_size - MIN_VMALLOC;
+ #ifdef UML_HOST_DARWIN
+ 	max_physmem = host_task_size - uml_physmem - iomem_size - MIN_VMALLOC;
++#endif
++#ifdef UML_HOST_OUNCE
++	max_physmem = host_task_size - uml_physmem - iomem_size;
+ #endif
+ 	if (physmem_size > max_physmem) {
+ 		physmem_size = max_physmem;
+@@ -616,6 +623,18 @@ int __init __no_stack_protector linux_main(int argc, char **argv, char **envp)
+ 	high_physmem = uml_physmem + physmem_size;
+ 	end_iomem = high_physmem + iomem_size;
+ 
++#ifdef UML_HOST_OUNCE
++	/* setup_physmem() keeps this part of RAM from every other use. */
++	virtmem_size = ALIGN(clamp(physmem_size / 32, 64UL << 20, 96UL << 20),
++			     PMD_SIZE);
++	if (physmem_size < 2 * virtmem_size + (uml_reserved - uml_physmem)) {
++		os_warn("%llu bytes of memory are too few\n", physmem_size);
++		return 1;
++	}
++	start_vm = ALIGN_DOWN(high_physmem - virtmem_size, PMD_SIZE);
++	end_vm = high_physmem;
++	goto sized;
++#endif
+ 	start_vm = VMALLOC_START;
+ 
+ 	virtmem_size = physmem_size;
+@@ -644,6 +663,9 @@ int __init __no_stack_protector linux_main(int argc, char **argv, char **envp)
+ 		os_info("Kernel virtual memory size shrunk to %lu bytes\n",
+ 			virtmem_size);
+ 
++#ifdef UML_HOST_OUNCE
++sized:
++#endif
+ 	arch_task_struct_size = sizeof(struct task_struct) + host_fp_size;
+ 
+ 	os_flush_stdout();
+diff --git a/include/linux/vmalloc.h b/include/linux/vmalloc.h
+index 179b22e..1e44bc8 100644
+--- a/include/linux/vmalloc.h
++++ b/include/linux/vmalloc.h
+@@ -53,6 +53,8 @@ struct iov_iter;		/* in uio.h */
+ #define VM_DEFER_KMEMLEAK	0
+ #endif
+ #define VM_SPARSE		0x00001000	/* sparse vm_area. not all pages are present. */
++#define VM_SHADOW		0x00002000	/* CONFIG_LINEAR_VMALLOC: a copy of its pages */
++#define VM_SHADOW_RO		0x00004000	/* that nothing writes to */
+ 
+ /* bits [20..32] reserved for arch specific ioremap internals */
+ 
+@@ -222,6 +224,10 @@ void *__must_check vrealloc_node_align_noprof(const void *p, size_t size,
+ #define vrealloc_node(...)			alloc_hooks(vrealloc_node_noprof(__VA_ARGS__))
+ #define vrealloc(...)				alloc_hooks(vrealloc_noprof(__VA_ARGS__))
+ 
++#ifdef CONFIG_LINEAR_VMALLOC
++void vmap_shadow_sync(void *address, int size, bool to_pages);
++#endif
++
+ extern void vfree(const void *addr);
+ extern void vfree_atomic(const void *addr);
+ 
+diff --git a/mm/Kconfig b/mm/Kconfig
+index 909561b..b6f3c5e 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -938,11 +938,18 @@ config ARCH_SUPPORTS_PUD_PFNMAP
+ config ARCH_MODULE_NEEDS_WEAK_PER_CPU
+        bool
+ 
++#
++# The host cannot give a page a second address: the vmalloc area is a part of
++# ordinary memory that the architecture reserves at boot.
++#
++config LINEAR_VMALLOC
++	bool
++
+ #
+ # UP and nommu archs use km based percpu allocator
+ #
+ config NEED_PER_CPU_KM
+-	depends on !SMP || !MMU
++	depends on !SMP || !MMU || LINEAR_VMALLOC
+ 	bool
+ 	default y
+ 
+diff --git a/mm/vmalloc.c b/mm/vmalloc.c
+index c19c76a..c96a0db 100644
+--- a/mm/vmalloc.c
++++ b/mm/vmalloc.c
+@@ -566,6 +566,15 @@ static int vmap_pages_pte_range(pmd_t *pmd, unsigned long addr,
+ 			break;
+ 		}
+ 
++#ifdef CONFIG_LINEAR_VMALLOC
++		/* The caller would use other memory than it asked for. */
++		if (WARN_ONCE(page_address(page) != (void *)addr,
++			      "page %#lx cannot also be at %#lx\n",
++			      page_to_pfn(page), addr)) {
++			err = -EOPNOTSUPP;
++			break;
++		}
++#endif
+ 		set_pte_at(&init_mm, addr, pte, mk_pte(page, prot));
+ 		(*nr)++;
+ 	} while (pte++, addr += PAGE_SIZE, addr != end);
+@@ -3008,6 +3017,16 @@ void vm_unmap_aliases(void)
+ }
+ EXPORT_SYMBOL_GPL(vm_unmap_aliases);
+ 
++#ifdef CONFIG_LINEAR_VMALLOC
++static void linear_area_pages(struct vm_struct *area, struct page **pages,
++			      unsigned int count);
++static void copy_shadow(struct vm_struct *area, unsigned int first,
++			unsigned int count, bool to_pages);
++static void *linear_vmap(struct page **pages, unsigned int count,
++			 unsigned long flags, pgprot_t prot);
++static bool linear_vunmap(const void *address);
++#endif
++
+ /**
+  * vm_unmap_ram - unmap linear kernel address space set up by vm_map_ram
+  * @mem: the pointer returned by vm_map_ram
+@@ -3020,6 +3039,10 @@ void vm_unmap_ram(const void *mem, unsigned int count)
+ 	struct vmap_area *va;
+ 
+ 	might_sleep();
++#ifdef CONFIG_LINEAR_VMALLOC
++	vunmap(mem);
++	return;
++#endif
+ 	BUG_ON(!addr);
+ 	BUG_ON(addr < VMALLOC_START);
+ 	BUG_ON(addr > VMALLOC_END);
+@@ -3062,6 +3085,9 @@ void *vm_map_ram(struct page **pages, unsigned int count, int node)
+ 	unsigned long addr;
+ 	void *mem;
+ 
++#ifdef CONFIG_LINEAR_VMALLOC
++	return vmap(pages, count, VM_MAP, PAGE_KERNEL);
++#endif
+ 	if (likely(count <= VMAP_MAX_ALLOC)) {
+ 		mem = vb_alloc(size, GFP_KERNEL);
+ 		if (IS_ERR(mem))
+@@ -3447,6 +3473,18 @@ void vfree(const void *addr)
+ 	if (!addr)
+ 		return;
+ 
++#ifdef CONFIG_LINEAR_VMALLOC
++	vm = find_vm_area(addr);
++	if (vm && (vm->flags & VM_SHADOW)) {
++		copy_shadow(vm, 0, vm->nr_pages, true);
++	} else if (vm) {
++		vm = remove_vm_area(addr);
++		atomic_long_sub(vm->nr_pages, &nr_vmalloc_pages);
++		kvfree(vm->pages);
++		kfree(vm);
++		return;
++	}
++#endif
+ 	vm = remove_vm_area(addr);
+ 	if (unlikely(!vm)) {
+ 		WARN(1, KERN_ERR "Trying to vfree() nonexistent vm area (%p)\n",
+@@ -3495,6 +3533,10 @@ void vunmap(const void *addr)
+ 
+ 	if (!addr)
+ 		return;
++#ifdef CONFIG_LINEAR_VMALLOC
++	if (linear_vunmap(addr))
++		return;
++#endif
+ 	vm = remove_vm_area(addr);
+ 	if (unlikely(!vm)) {
+ 		WARN(1, KERN_ERR "Trying to vunmap() nonexistent vm area (%p)\n",
+@@ -3542,6 +3584,9 @@ void *vmap(struct page **pages, unsigned int count,
+ 	if (count > totalram_pages())
+ 		return NULL;
+ 
++#ifdef CONFIG_LINEAR_VMALLOC
++	return linear_vmap(pages, count, flags, prot);
++#endif
+ 	size = (unsigned long)count << PAGE_SHIFT;
+ 	/* Align to the architecture's mapping group so that grouped pages
+ 	 * passed in by the caller map as whole groups. */
+@@ -3711,6 +3756,117 @@ vm_area_alloc_pages(gfp_t gfp, int nid,
+ 	return nr_allocated;
+ }
+ 
++#ifdef CONFIG_LINEAR_VMALLOC
++/*
++ * A host that cannot give a page a second address has the vmalloc area be
++ * ordinary memory, reserved at boot: the pages of an allocation are the ones
++ * at its addresses, and mapping them changes nothing.
++ *
++ * vmap() of pages that lie one after another is their own address. Any other
++ * set gets a copy, which flush_kernel_vmap_range() writes to the pages,
++ * invalidate_kernel_vmap_range() reads from them, and vunmap() writes back
++ * unless it was read-only.
++ */
++static void linear_area_pages(struct vm_struct *area, struct page **pages,
++			      unsigned int count)
++{
++	unsigned int index;
++
++	for (index = 0; index < count; index++)
++		pages[index] = virt_to_page(area->addr + index * PAGE_SIZE);
++}
++
++static void copy_shadow(struct vm_struct *area, unsigned int first,
++			unsigned int count, bool to_pages)
++{
++	unsigned int index;
++
++	for (index = first; index < first + count && index < area->nr_pages;
++	     index++) {
++		void *page = page_address(area->pages[index]);
++		void *shadow = area->addr + index * PAGE_SIZE;
++
++		if (to_pages)
++			copy_page(page, shadow);
++		else
++			copy_page(shadow, page);
++	}
++}
++
++void vmap_shadow_sync(void *address, int size, bool to_pages)
++{
++	struct vm_struct *area = find_vm_area(address);
++	unsigned int first;
++
++	if (!area || !(area->flags & VM_SHADOW))
++		return;
++	first = (address - area->addr) >> PAGE_SHIFT;
++	copy_shadow(area, first, DIV_ROUND_UP(offset_in_page(address) + size,
++					      PAGE_SIZE), to_pages);
++}
++
++static void *linear_vmap(struct page **pages, unsigned int count,
++			 unsigned long flags, pgprot_t prot)
++{
++	unsigned long size = (unsigned long)count << PAGE_SHIFT;
++	struct vm_struct *area;
++	unsigned int index;
++
++	for (index = 1; index < count; index++)
++		if (page_to_pfn(pages[index]) != page_to_pfn(pages[0]) + index)
++			break;
++	if (index == count && !(flags & VM_MAP_PUT_PAGES))
++		return page_address(pages[0]);
++	/* A user mapping of the pages would not see what a copy holds. */
++	if (flags & VM_USERMAP) {
++		pr_warn_once("vmap: %pS cannot share scattered pages\n",
++			     __builtin_return_address(1));
++		return NULL;
++	}
++
++	area = __get_vm_area_node(size, 1, PAGE_SHIFT, flags | VM_SHADOW,
++				  VMALLOC_START, VMALLOC_END, NUMA_NO_NODE,
++				  GFP_KERNEL, __builtin_return_address(1));
++	if (!area)
++		return NULL;
++	if (flags & VM_MAP_PUT_PAGES)
++		area->pages = pages;
++	else
++		area->pages = kvmemdup(pages, array_size(count, sizeof(*pages)),
++				       GFP_KERNEL);
++	if (!area->pages) {
++		free_vm_area(area);
++		return NULL;
++	}
++	area->nr_pages = count;
++	if (!pte_write(pfn_pte(0, prot)))
++		area->flags |= VM_SHADOW_RO;
++	copy_shadow(area, 0, count, false);
++	pr_info_once("vmap: %pS works on a copy of %u pages\n",
++		     __builtin_return_address(1), count);
++	return area->addr;
++}
++
++/* Returns whether @address was a vmap() that needs nothing more. */
++static bool linear_vunmap(const void *address)
++{
++	struct vm_struct *area;
++	struct page **pages;
++
++	if (!is_vmalloc_addr(address))
++		return true;
++	area = find_vm_area(address);
++	if (!area || !(area->flags & VM_SHADOW))
++		return false;
++	if (!(area->flags & VM_SHADOW_RO))
++		copy_shadow(area, 0, area->nr_pages, true);
++	pages = area->pages;
++	kfree(remove_vm_area(address));
++	kvfree(pages);
++	return true;
++}
++#endif
++
+ static void *__vmalloc_area_node(struct vm_struct *area, gfp_t gfp_mask,
+ 				 pgprot_t prot, unsigned int page_shift,
+ 				 unsigned int group_order, int node)
+@@ -3761,6 +3917,17 @@ static void *__vmalloc_area_node(struct vm_struct *area, gfp_t gfp_mask,
+ 	 * Please note, the __vmalloc_node_range_noprof() falls-back
+ 	 * to order-0 pages if high-order attempt is unsuccessful.
+ 	 */
++#ifdef CONFIG_LINEAR_VMALLOC
++	linear_area_pages(area, area->pages, nr_small_pages);
++	area->nr_pages = nr_small_pages;
++	if (want_init_on_alloc(gfp_mask))
++		memset(area->addr, 0, size);
++	atomic_long_add(area->nr_pages, &nr_vmalloc_pages);
++	if (vmap_pages_range(addr, addr + size, prot, area->pages,
++			     PAGE_SHIFT) < 0)
++		goto fail;
++	return area->addr;
++#endif
+ 	area->nr_pages = vm_area_alloc_pages((alloc_order ?
+ 		gfp_mask & ~__GFP_NOFAIL : gfp_mask) | __GFP_NOWARN,
+ 		node, alloc_order, nr_small_pages, area->pages);
+diff --git a/scripts/link-vmlinux.sh b/scripts/link-vmlinux.sh
+index e37550d..c8a5a6b 100755
+--- a/scripts/link-vmlinux.sh
++++ b/scripts/link-vmlinux.sh
+@@ -80,7 +80,7 @@ vmlinux_link()
+ 		wl=-Wl,
+ 		ld="${CC}"
+ 		ldflags="${CFLAGS_vmlinux}"
+-		if [ "${UML_HOST_OS}" = "Darwin" ]; then
++		if [ "${UML_HOST_OS}" = "Darwin" ] || [ "${UML_HOST_OS}" = "Ounce" ]; then
+ 			ldlibs=""
+ 		else
+ 			ldlibs="-lutil -lrt -lpthread"

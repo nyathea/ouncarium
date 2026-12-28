@@ -1,0 +1,170 @@
+um: rings that wrap around without a second mapping
+
+With CONFIG_LINEAR_VMALLOC each page has one address in the kernel, and vmap()
+of scattered pages works on a copy. BPF's ring buffer maps its data twice, one
+after the other, so that a record at the end goes on at the start: give the ring
+a second data area instead and copy what wraps. User space still gets the two
+mappings of one area. io_uring shares its regions with user space, so a region
+that is scattered has to fail instead of being a copy.
+---
+--- a/io_uring/memmap.c
++++ b/io_uring/memmap.c
+@@ -183,7 +183,10 @@ static int io_region_init_ptr(struct io_mapped_region *mr)
+ 	    (mr->flags & IO_REGION_F_USER_PROVIDED) &&
+ 	    !io_region_pages_grouped(mr->pages, mr->nr_pages))
+ 		return -EINVAL;
+-	ptr = vmap(mr->pages, io_region_nr_backing(mr), VM_MAP, PAGE_KERNEL);
++	/* A copy (CONFIG_LINEAR_VMALLOC) is no use: user space maps the pages. */
++	ptr = vmap(mr->pages, io_region_nr_backing(mr),
++		   VM_MAP | (IS_ENABLED(CONFIG_LINEAR_VMALLOC) ? VM_USERMAP : 0),
++		   PAGE_KERNEL);
+ 	if (!ptr)
+ 		return -ENOMEM;
+ 
+--- a/kernel/bpf/ringbuf.c
++++ b/kernel/bpf/ringbuf.c
+@@ -99,6 +99,52 @@ static int bpf_ringbuf_nr_lead_pages(size_t data_sz)
+ 	return (group - used % group) % group;
+ }
+ 
++#ifdef CONFIG_LINEAR_VMALLOC
++/* A page has one kernel address here, so the second data area is memory of its
++ * own. The kernel uses only the start of it, for the record that wraps, and
++ * bpf_ringbuf_sync_wrapped() copies that. User space sees the first area twice.
++ */
++static struct bpf_ringbuf *bpf_ringbuf_area_alloc(size_t data_sz, int numa_node)
++{
++	struct bpf_ringbuf *rb;
++
++	rb = vmalloc_user(RINGBUF_NR_META_PAGES * PAGE_SIZE + 2 * data_sz);
++	if (!rb)
++		return NULL;
++	rb->nr_pages = RINGBUF_NR_META_PAGES + (data_sz >> PAGE_SHIFT);
++	return rb;
++}
++
++static int bpf_ringbuf_mmap(struct vm_area_struct *vma, struct bpf_ringbuf *rb)
++{
++	unsigned long nr_data = (rb->mask + 1) >> PAGE_SHIFT;
++	unsigned long nr_first = RINGBUF_NR_META_PAGES + nr_data;
++	unsigned long nr_all = nr_first + nr_data;
++	unsigned long index = vma->vm_pgoff, count = vma_pages(vma), i;
++
++	if (index >= nr_all - RINGBUF_PGOFF ||
++	    count > nr_all - RINGBUF_PGOFF - index)
++		return -EINVAL;
++	index += RINGBUF_PGOFF;
++	for (i = 0; i < count; i++, index++) {
++		unsigned long page = index < nr_first ? index : index - nr_data;
++		int err;
++
++		err = vm_insert_page(vma, vma->vm_start + i * PAGE_SIZE,
++				     vmalloc_to_page((void *)rb + page * PAGE_SIZE));
++		if (err)
++			return err;
++	}
++	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
++	return 0;
++}
++#else
++static int bpf_ringbuf_mmap(struct vm_area_struct *vma, struct bpf_ringbuf *rb)
++{
++	/* remap_vmalloc_range() checks size and offset constraints */
++	return remap_vmalloc_range(vma, rb, vma->vm_pgoff + RINGBUF_PGOFF);
++}
++
+ static struct bpf_ringbuf *bpf_ringbuf_area_alloc(size_t data_sz, int numa_node)
+ {
+ 	const gfp_t flags = GFP_KERNEL_ACCOUNT | __GFP_RETRY_MAYFAIL |
+@@ -174,6 +220,7 @@ static struct bpf_ringbuf *bpf_ringbuf_area_alloc(size_t data_sz, int numa_node)
+ 	bpf_map_area_free(pages);
+ 	return NULL;
+ }
++#endif
+ 
+ static void bpf_ringbuf_notify(struct irq_work *work)
+ {
+@@ -245,6 +292,10 @@ static void bpf_ringbuf_free(struct bpf_ringbuf *rb)
+ {
+ 	irq_work_sync(&rb->work);
+ 
++#ifdef CONFIG_LINEAR_VMALLOC
++	vfree(rb);
++	return;
++#endif
+ 	/* copy pages pointer and nr_pages to local variable, as we are going
+ 	 * to unmap rb itself with vunmap() below
+ 	 */
+@@ -300,9 +351,7 @@ static int ringbuf_map_mmap_kern(struct bpf_map *map, struct vm_area_struct *vma
+ 		if (vma->vm_pgoff != 0 || vma->vm_end - vma->vm_start != PAGE_SIZE)
+ 			return -EPERM;
+ 	}
+-	/* remap_vmalloc_range() checks size and offset constraints */
+-	return remap_vmalloc_range(vma, rb_map->rb,
+-				   vma->vm_pgoff + RINGBUF_PGOFF);
++	return bpf_ringbuf_mmap(vma, rb_map->rb);
+ }
+ 
+ static int ringbuf_map_mmap_user(struct bpf_map *map, struct vm_area_struct *vma)
+@@ -319,8 +368,7 @@ static int ringbuf_map_mmap_user(struct bpf_map *map, struct vm_area_struct *vma
+ 			 */
+ 			return -EPERM;
+ 	}
+-	/* remap_vmalloc_range() checks size and offset constraints */
+-	return remap_vmalloc_range(vma, rb_map->rb, vma->vm_pgoff + RINGBUF_PGOFF);
++	return bpf_ringbuf_mmap(vma, rb_map->rb);
+ }
+ 
+ static unsigned long ringbuf_avail_data_sz(struct bpf_ringbuf *rb)
+@@ -441,6 +489,24 @@ static u32 bpf_ringbuf_wrapped_len(struct bpf_ringbuf *rb, unsigned long rec_pos
+ 	return rec_pos + len > data_sz ? rec_pos + len - data_sz : 0;
+ }
+ 
++/* Make the first mapping (@publish) or the second one show what was written
++ * through the other.
++ */
++static void bpf_ringbuf_sync_wrapped(struct bpf_ringbuf *rb, u32 wrapped,
++				     bool publish)
++{
++	void *second = rb->data + rb->mask + 1;
++
++	/* Other records may lie right behind these bytes: not one more. */
++	if (IS_ENABLED(CONFIG_LINEAR_VMALLOC))
++		memcpy(publish ? (void *)rb->data : second,
++		       publish ? second : (void *)rb->data, wrapped);
++	else if (publish)
++		flush_kernel_vmap_range(second, wrapped);
++	else
++		invalidate_kernel_vmap_range(second, wrapped);
++}
++
+ static void *__bpf_ringbuf_reserve(struct bpf_ringbuf *rb, u64 size)
+ {
+ 	unsigned long cons_pos, prod_pos, new_prod_pos, pend_pos, flags;
+@@ -501,7 +567,7 @@ static void *__bpf_ringbuf_reserve(struct bpf_ringbuf *rb, u64 size)
+ 	 */
+ 	wrapped = bpf_ringbuf_wrapped_len(rb, prod_pos & rb->mask, len);
+ 	if (unlikely(wrapped))
+-		invalidate_kernel_vmap_range(rb->data + rb->mask + 1, wrapped);
++		bpf_ringbuf_sync_wrapped(rb, wrapped, false);
+ 
+ 	return (void *)hdr + BPF_RINGBUF_HDR_SZ;
+ }
+@@ -543,7 +609,7 @@ static void bpf_ringbuf_commit(void *sample, u64 flags, bool discard)
+ 					  round_up((hdr->len & ~BPF_RINGBUF_BUSY_BIT) +
+ 						   BPF_RINGBUF_HDR_SZ, 8));
+ 	if (unlikely(wrapped))
+-		flush_kernel_vmap_range(rb->data + rb->mask + 1, wrapped);
++		bpf_ringbuf_sync_wrapped(rb, wrapped, true);
+ 
+ 	/* update record header with correct final size prefix */
+ 	xchg(&hdr->len, new_len);
+@@ -771,7 +837,7 @@ static int __bpf_user_ringbuf_peek(struct bpf_ringbuf *rb, void **sample, u32 *s
+ 	/* A wrapped sample is read through the second mapping. */
+ 	wrapped = bpf_ringbuf_wrapped_len(rb, cons_pos & rb->mask, total_len);
+ 	if (unlikely(wrapped))
+-		invalidate_kernel_vmap_range(rb->data + rb->mask + 1, wrapped);
++		bpf_ringbuf_sync_wrapped(rb, wrapped, false);
+ 
+ 	*sample = (void *)((uintptr_t)rb->data +
+ 			   (uintptr_t)((cons_pos + BPF_RINGBUF_HDR_SZ) & rb->mask));

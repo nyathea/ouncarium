@@ -1,0 +1,127 @@
+diff --git a/darwin/cpu/arm64/aarch32/semantics_control.cpp b/darwin/cpu/arm64/aarch32/semantics_control.cpp
+index 42c8eba86..8cf7913e0 100644
+--- a/darwin/cpu/arm64/aarch32/semantics_control.cpp
++++ b/darwin/cpu/arm64/aarch32/semantics_control.cpp
+@@ -69,7 +69,7 @@ namespace {
+ [[nodiscard]] std::uint64_t read_counter() noexcept
+ {
+ 	std::uint64_t value;
+-	asm volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(value) : : "memory");
++	asm volatile("isb\n\tmrs %0, " OUNCE_HOST_COUNTER : "=r"(value) : : "memory");
+ 	return value;
+ }
+ 
+diff --git a/darwin/cpu/arm64/gadgets/executor.cpp b/darwin/cpu/arm64/gadgets/executor.cpp
+index 4266d0d51..32cfa6d3b 100644
+--- a/darwin/cpu/arm64/gadgets/executor.cpp
++++ b/darwin/cpu/arm64/gadgets/executor.cpp
+@@ -2293,7 +2293,15 @@ private:
+ 	/* Slabs come from the cache's own heap, which a cache that ends gives back
+ 	 * whole. */
+ 	struct SlabDelete final {
+-		::uml::memory::DomainHeap *heap{};
++		/* Constructors instead of a member initializer: libstdc++ asks
++		 * whether this type is default constructible before the enclosing
++		 * class is complete, when an initializer is not yet known. */
++		SlabDelete() noexcept : heap{nullptr} {}
++		explicit SlabDelete(::uml::memory::DomainHeap *from) noexcept
++			: heap{from}
++		{
++		}
++		::uml::memory::DomainHeap *heap;
+ 		void operator()(Slab *slab) const noexcept
+ 		{
+ 			slab->~Slab();
+diff --git a/darwin/cpu/arm64/jit/a32/a32_compiler_control.cpp b/darwin/cpu/arm64/jit/a32/a32_compiler_control.cpp
+index fbb0e4929..5358a6fa4 100644
+--- a/darwin/cpu/arm64/jit/a32/a32_compiler_control.cpp
++++ b/darwin/cpu/arm64/jit/a32/a32_compiler_control.cpp
+@@ -332,7 +332,7 @@ A32Compiler::Flow A32Compiler::emit_coprocessor() {
+     // MRRC p15, 1, Rt, Rt2, c14: the 64-bit virtual count.
+     const unsigned t = static_cast<unsigned>(o.t);
+     const unsigned t2 = static_cast<unsigned>(o.t2);
+-    emit(0xd53b'e040U); // mrs x0, cntvct_el0
++    emit(OUNCE_MRS_HOST_COUNTER); // mrs x0, the host's counter
+     const auto low = def(t, false, fallback_n);
+     emit(enc::mov(low.native.host, 0));
+     done(low);
+diff --git a/darwin/cpu/arm64/jit/jit_compile_arena.hpp b/darwin/cpu/arm64/jit/jit_compile_arena.hpp
+index 679006102..916fa7019 100644
+--- a/darwin/cpu/arm64/jit/jit_compile_arena.hpp
++++ b/darwin/cpu/arm64/jit/jit_compile_arena.hpp
+@@ -81,7 +81,7 @@ private:
+ /* The allocator of a compilation's containers: the arena while it has room,
+  * the heap otherwise, and the heap alone when it names no arena (the tests'
+  * compilers). Containers that share an arena compare equal. */
+-template <typename T> class ArenaAllocator final {
++template <typename T> class ArenaAllocator {
+ public:
+   using value_type = T;
+ 
+diff --git a/darwin/cpu/arm64/jit/v2/v2_system.cpp b/darwin/cpu/arm64/jit/v2/v2_system.cpp
+index 263677feb..9a1404f70 100644
+--- a/darwin/cpu/arm64/jit/v2/v2_system.cpp
++++ b/darwin/cpu/arm64/jit/v2/v2_system.cpp
+@@ -259,10 +259,13 @@ std::optional<SystemForm> decode_system(std::uint32_t word, std::uint8_t sme_mod
+ 	}
+ 	switch (word & 0xffff'ffe0U) {
+ 	case mrs_cntfrq:
+-	case mrs_cntvct:
+ 		form.kind = Kind::counter_read;
+ 		form.value = word & 0xffff'ffe0U;
+ 		return form;
++	case mrs_cntvct:
++		form.kind = Kind::counter_read;
++		form.value = OUNCE_MRS_HOST_COUNTER;
++		return form;
+ 	case mrs_cntvctss:
+ 		if (!::uml::cpu::host_capabilities().has(::uml::cpu::ArmFeature::ecv))
+ 			return std::nullopt;
+diff --git a/darwin/cpu/gadget_cache_budget.hpp b/darwin/cpu/gadget_cache_budget.hpp
+index e48fcda87..e8f63d195 100644
+--- a/darwin/cpu/gadget_cache_budget.hpp
++++ b/darwin/cpu/gadget_cache_budget.hpp
+@@ -204,7 +204,7 @@ host_epoch_scale() noexcept
+ {
+ 	static const auto scale = detail::host_epoch_scale();
+ 	std::uint64_t ticks;
+-	asm volatile("mrs %0, cntvct_el0" : "=r"(ticks));
++	asm volatile("mrs %0, " OUNCE_HOST_COUNTER : "=r"(ticks));
+ 	return detail::epoch_from_ticks(ticks, scale);
+ }
+ 
+diff --git a/darwin/memory/domain_heap.hpp b/darwin/memory/domain_heap.hpp
+index bdfa173da..7157d4fb9 100644
+--- a/darwin/memory/domain_heap.hpp
++++ b/darwin/memory/domain_heap.hpp
+@@ -258,7 +258,7 @@ private:
+  * a moved or swapped container keeps the heap its nodes came from.
+  */
+ template <typename T>
+-class DomainAllocator final {
++class DomainAllocator {
+ public:
+ 	using value_type = T;
+ 	using propagate_on_container_copy_assignment = std::true_type;
+@@ -398,7 +398,7 @@ private:
+ /* A standard allocator over a scratch arena; deallocate does nothing, so a
+  * container that grows leaves its old storage to the reset. */
+ template <typename T>
+-class ScratchAllocator final {
++class ScratchAllocator {
+ public:
+ 	using value_type = T;
+ 	using is_always_equal = std::false_type;
+diff --git a/darwin/memory/mmu/frame_heap.hpp b/darwin/memory/mmu/frame_heap.hpp
+index 09580407b..c9780ab36 100644
+--- a/darwin/memory/mmu/frame_heap.hpp
++++ b/darwin/memory/mmu/frame_heap.hpp
+@@ -45,7 +45,7 @@ inline void frame_deallocate(DomainHeap *heap, void *block, std::size_t bytes,
+ }
+ 
+ template <typename T>
+-class FrameAllocator final {
++class FrameAllocator {
+ public:
+ 	using value_type = T;
+ 	using propagate_on_container_copy_assignment = std::true_type;

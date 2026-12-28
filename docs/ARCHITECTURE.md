@@ -1,0 +1,210 @@
+# How Ouncarium works
+
+```
+Android (arm64, unmodified)
+   system calls, page faults
+Linux 6.18, User-Mode Linux, native arm64 code        kernel/
+   calls of the host             virtio devices
+CPU engine, software MMU         devices              Kernarium + host/port, runtime/
+Horizon: heap, threads, kaiHEN's RO, OunceVK          host/horizon, apps/boot
+```
+
+The numbers here are from a console with firmware 23.0.1 unless they name the Mac.
+
+## Why Kernarium is the base
+
+Android needs `fork` (every app is forked from zygote), separate address spaces, 4 KiB pages and
+binder. Kernarium gives every guest process its own 47-bit address space through a software MMU, and it
+already ran LineageOS. The other way, Linux in the program with native guest code in one shared address space,
+suits a desktop, but Android's zygote does not fit in it.
+
+## What Horizon allows
+
+| Fact | Consequence |
+| --- | --- |
+| A system call outside the host game's rights ends the process | `tools/check_svc.py` looks through each build for them |
+| `svcMapPhysicalMemory` is not usable | All memory is heap. A page of guest RAM has one address in the program |
+| Executable memory comes only from kaiHEN's RO, never writable and executable at once | The JIT writes to a buffer and asks for each piece of code to be published |
+| Programs cannot read the CPU's ID registers | A fixed table of features, `host/port/host_cpu.cpp` |
+| Programs read `CNTPCT_EL0` only | The engine and the guest's vDSO make the virtual counter from it |
+| No signals, and a fault ends the process | Interrupts are a flag that the engine checks. "No-fault" reads check the address first |
+| A thread keeps its core from others of its priority | Each guest CPU has a core of its own. The threads of devices and of the GPU's driver stand above the guest CPUs on cores 4 and 5 |
+| The kernel maps blocks of 2 MiB only when address and memory are equally far into one | `host/horizon/code_address.hpp` picks such addresses. A read anywhere in RAM then takes about as long as the memory itself |
+| Six cores and about 9 GiB of heap for an application | Six guest CPUs, and all RAM for Android but 1,500 MiB |
+
+`TPIDR_EL0` is free for the program. Clang finds thread-local variables through it, while libounce keeps its
+thread pointer elsewhere, so each thread copies the pointer when it starts (`host/horizon/host.cpp`).
+
+## The CPU engine
+
+Upstream's engine is written for Apple's assembler and Mach. Apple's clang compiles it here too, for ELF:
+`tools/elfize.py` converts sections and visibility, `tools/assemble.py` takes the leading underscore off the
+symbols, and devkitA64 links. `host/compat` has the few Darwin headers that it includes, `host/port` what replaces files that
+depend on Mach. `patches/kernarium` has the other changes.
+
+There are three ways to run guest code, and `host/port/tiered_engine.cpp` chooses:
+
+1. **The interpreter** (upstream's "gadgets") runs everything first.
+2. **The JIT** gets what has run for about 4,096 instructions. A request to publish code goes to another process and takes some
+   50 µs, so a thread of its own sends up to 256 pieces at once (`code_publisher.cpp`), and no guest CPU waits
+   for it. The interpreter goes on until the code can run.
+3. **Code made ahead of time**, `aot.bin`, has Android's libraries. Nearly all instructions of a start run there.
+
+### Code made ahead of time
+
+Kernarium rewrites Android's libraries into code that the engine can jump to: each memory access goes through the
+software MMU, and some registers are borrowed. `patches/kernarium/0006` makes that leaner. It borrows the registers that
+compilers use least, checks once for several accesses, and counts the time slice only at function entries
+and backward branches. The result is 2.5 instructions for one of Android's, 3.1 before.
+
+- `host/port/ahead_code.cpp` reads the file before the kernel starts, and kaiHEN maps it like the kernel.
+- It cannot run for the wrong code: the kernel says which pages can never change (files on EROFS), and the
+  engine compares each with its SHA-256 before it enters.
+- SHA-512 and I8MM instructions, which the A78C lacks, go to the engine.
+- System UI and the home screen are too large to convert as a whole. `tools/android-functions` names the functions
+  that run, and `tools/record-code` says how that list is made.
+
+To make the file, unpack Kernarium's `…-aot.tar.gz` of the same release, get the libraries that its `manifest.json` lists out of a
+running Android with `adb pull`, and run `tools/convert-android.py`. `tools/make-aot.py` makes a slower one from Kernarium's own
+code, without the libraries.
+
+## The Linux kernel
+
+Linux 6.18.67 with Kernarium's patches, ours (`kernel/patches`) and our host layer
+(`kernel/overlay/arch/um/os-Ounce`). `vmlinux` is a position-independent ELF file that uses no C library. It asks for
+everything by name: the engine's functions and those of `os-Ounce/host/uml_ounce_host.h`. The same file runs
+on the console and in the container on the Mac.
+
+- **One address per page.** The image comes first in one block of memory, and guest RAM follows. `vmalloc()` uses a part of RAM
+  that is set aside at boot. `vmap()` of pages that are not in a row works on a copy. BPF's ring buffer, which wants its data
+  mapped twice in a row, has a second area instead.
+- **The disk** is a file, with User-Mode Linux's own driver. A request goes as a whole to a thread of the host's,
+  and other tasks run meanwhile. When Linux flushes its disk, the program syncs the file.
+- **The clock** is read in the vDSO, without a system call.
+- **The page-table lock** is not held while the engine stops an app's threads: more rights need no stop, and a page
+  that is no longer used loses its rights at the next replay.
+- **The power button** (+ twice) works like Ctrl-Alt-Del. Android's own menu saves more.
+
+### Android
+
+The image is Kernarium's build, unchanged. `get-android.py` takes its kernel options from the release, without `audit=1`,
+which would log every system call that SELinux looks at. The data disk is made on the console, by a recipe with the partition
+table and zeros for the start of each partition.
+
+- SELinux's rules know the graphics card and the battery by their places, so they must be the first two devices.
+- With the kernel option `logcat=I` the kernel prints Android's log (`os-Ounce/logcat.c`).
+- Eight programs that a console hardly needs are turned off, through a direct line to `adbd`
+  (`apps/boot/programs.cpp`, `runtime/devices/socket.cpp`). No check is turned off for that. The key is made in memory
+  for one start.
+
+## Graphics
+
+### OpenGL
+
+    Android's Mesa (Virgl) -> devices/gpu.cpp -> graphics/virgl.cpp, context.cpp -> Zink -> OunceVK
+
+Virgl is Mesa's own driver interface, Gallium, sent through a queue. virglrenderer turns that back into OpenGL. Here
+`runtime/graphics` calls the driver itself, so nothing goes through OpenGL twice. Shaders come as TGSI text;
+`patches/mesa/0005` teaches Mesa's reader of it all of OpenGL ES 3.2. `virgl_capabilities.cpp` offers what the driver has.
+
+- **The windows** are put together by the GPU. The guest's graphics card has overlay planes (`kernel/patches/0005`), Android's
+  composer finds them by itself, and `composer.cpp` draws the layers.
+- **One GPU session.** Horizon gives a program one at a time, so libounce's framebuffer is closed before the GPU opens. From then
+  on the text screen is a picture that the renderer puts over the guest's.
+- **What Zink needed for OunceVK's finished library** is in `patches/mesa/0002`: device functions are looked up through
+  the exported `vkGetInstanceProcAddr`, and the swapchain has no flags.
+- Compiled shaders are kept in `/switch/ouncarium/shader-cache`.
+
+### Vulkan
+
+    Android's Mesa (Venus) -> devices/gpu.cpp -> virglrenderer's Venus -> venus/door.cpp -> OunceVK
+
+A Vulkan call is packed by the guest and carried out by the driver as it is. The receiver wants file descriptors for memory
+and a driver that exports it. `memory.cpp` hands out numbers instead, and `door.cpp` stands between it and the driver.
+
+- **The window.** Android maps the GPU's memory into its programs. The graphics card has 4 GiB of addresses above all RAM for
+  that. They are addresses, no memory: `runtime/kernel/window.cpp` knows what is there.
+- **Pictures** of a Vulkan program's window are copied once into memory that is neither compressed nor part of
+  a larger piece (`patches/mesa/0004`), and both sides use that.
+- **Limits:** eight Vulkan devices at once, one of them ours. A program's own pipeline cache is ignored.
+
+### Borrowed RAM
+
+A reserved byte is a used byte on Horizon, so little is kept back for the GPU. Two fifths of Android's RAM are an area (Linux's CMA) that
+holds only pages that can move. `runtime/kernel/lending.cpp` asks for blocks of it when a Vulkan program allocates 4 MiB or
+more, and gives them back later. `tools/build-mesa.sh` renames the driver's `malloc` for that
+(`runtime/venus/borrow_horizon.cpp`). The GPU uses that memory as fast as its own. Wild Life borrowed 824 MiB.
+
+The driver's first block of 64 MiB holds all small memory that the CPU sees, and each submission needs some KiB of it. When
+programs filled it, Vulkan said "device lost". `room_horizon.cpp` keeps its last 1 MiB for submissions.
+
+## The other devices
+
+They are virtio devices in C++ (`runtime/devices`), each with a thread of its own. They check everything that the guest gives
+them.
+
+- **Video** (`video.cpp`, `runtime/video`): Android's `c2.v4l2` decoders use `/dev/video0`. The console's decoder does H.264 and VP9 of 8
+  bits up to 1920x1088, two at a time. FFmpeg does HEVC, 10 bits, and whatever the other refuses. The decoder counts in
+  microseconds and rounds times. H.264's height has to be told in whole squares of 16. A flush makes libounce
+  forget the picture that it took early, so the program keeps it.
+- **Sound** (`sound.cpp`, `apps/boot/speaker.cpp`): two streams, mixed in pieces of 10 ms. Without a sound card videos
+  skip, since players take their time from the sound.
+- **Network** (`network.cpp`, `runtime/network/router.cpp`): the router ends each TCP connection and UDP exchange of the guest's and makes it again
+  with a socket of the program's. It reaches what the console reaches, but not the console itself. No IPv6 and no multicast.
+- **Apps from a PC:** while that is on, the router puts port 5555 of the console through to Android's `adbd`. Android's own check of
+  keys stays on.
+- **Touch** (`touchscreen.cpp`): read every 4 ms. Once per picture was too seldom, and Android left pictures out. No finger that comes
+  or leaves is lost.
+- **Battery** (`battery.cpp`): the charge that the console's own menu shows.
+
+## Memory
+
+| What | How much |
+| --- | --- |
+| Android's RAM | what is free but 1,500 MiB, at most 8 GiB (`choose_ram()`), some 6.4 GiB |
+| `aot.bin` | 581 MiB |
+| Translated code, twice | 2 x 96 MiB |
+| Engine's own heap | grows by 8 MiB |
+| Linux's `vmalloc` area, in Android's RAM | 96 MiB |
+
+The log's `speed:` lines say how much heap was free at the least.
+
+## Clocks
+
+`apps/boot/clocks.cpp` sets the CPU to 1,702 MHz and the RAM to 3,200 MHz in the hand and the system's highest in the dock (3,750 on the
+console tried), through `clkrst`. It
+reads the voltages and never sets one.
+
+- A rate ends with the session that set it, so the session stays open. Rates that are lost are set again.
+- **In the hand, raised RAM can halve the CPU's clock** while `clkrst` still names the full one. So the program measures
+  the CPU. When it is below 90% twice in a row, first the RAM and then the CPU goes back.
+- The usual rates come back at the end, and at 85 °C.
+
+## What limits the speed
+
+Android is up after 31 to 32 s (82 s in the first version that showed a picture). What an app needs to open is
+the CPU time of its main thread: 44 to 65% in the code made ahead of time, 8 to 14% in the engine, 5 to 11% in Linux, and 4 to 22% in
+preparing and interpreting code that is not in `aot.bin`. It is the speed of one core, spread over a thousand functions with less than 4% each. The GPU and more cores do not help there.
+
+`cpu-profile.bin` beside the log has what each CPU did, 500 times a second from "Android is up" on. `tools/profile.py` shows
+it. `tools/symbolize.py` names the places in kaiHEN's crash reports.
+
+These were tried and are not worth another try without a new idea:
+
+| Tried | Result |
+| --- | --- |
+| An idle CPU looks for work for 50 µs before it sleeps | It rarely finds any |
+| Publishing translated code at once instead of every 5 ms | No difference |
+| Linux's tick at 250 Hz, more weight for the app in front | Not smoother |
+| Compiling apps with ART's `speed`, class images | Apps open no faster |
+| A kaiHEN plugin that unpacks files on cores 6 and 7 | Works, no gain |
+| Guest CPUs on cores 6 and 7 through a plugin | The kernel refuses: it places only the caller's own threads |
+| Engine and Linux in a plugin | A plugin gets about 130 MiB |
+| Android's calls answered by Horizon instead of Linux | Calls are cheap already. Fork, shared libraries, binder and page faults need the software MMU |
+
+## In the container on the Mac
+
+`tools/build-linux.sh` builds the engine, the kernel's loader and the devices for arm64 Linux, with Mesa's
+software drivers. `tools/boot-android.sh` starts Android with it. That is good for finding mistakes in the kernel, the engine and the
+devices. It says nothing about OunceVK, Horizon's scheduling, its limits on memory or speed: the console's
+CPU is 2.4 to 5 times slower than a Mac's.

@@ -1,0 +1,16 @@
+diff --git a/darwin/cpu/arm64/gadgets/gadget_simd_selection.cpp b/darwin/cpu/arm64/gadgets/gadget_simd_selection.cpp
+index 69c56173b..c60740b24 100644
+--- a/darwin/cpu/arm64/gadgets/gadget_simd_selection.cpp
++++ b/darwin/cpu/arm64/gadgets/gadget_simd_selection.cpp
+@@ -1386,6 +1386,11 @@ namespace uml::cpu::arm64::gadgets::selection {
+ [[nodiscard]] Gadget floating_complex_gadget(
+ 	const detail::FloatingComplex &decoded) noexcept
+ {
++	/* These entries are the host's own FCADD and FCMLA. Without them the
++	 * virtual CPU does not have FEAT_FCMA either, as its ID registers say
++	 * (id_registers.hpp), and the instruction is undefined. */
++	if (!host_capabilities().has(ArmFeature::fcma))
++		return nullptr;
+ 	const unsigned shape = UML_FLOATING_VECTOR_SHAPE(decoded);
+ #define UML_COMPLEX_ADD(shape) std::array<Gadget, 2>{ \
+ 	uml_arm64_gadget_floating_complex_fcadd_##shape##_90, \

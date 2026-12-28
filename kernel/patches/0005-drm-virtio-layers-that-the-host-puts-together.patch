@@ -1,0 +1,353 @@
+drm/virtio: layers that the host puts together
+
+The host has a GPU that can put windows over each other, which this device had no
+command for: Android had to draw them all into one picture first. With the new
+feature a CRTC has a primary plane and seven overlays, each with a place, a part of
+its buffer, an opacity and a way to blend, and the driver sends all of them in one
+command for each commit. Without the feature everything is as before.
+---
+--- a/drivers/gpu/drm/virtio/virtgpu_display.c
++++ b/drivers/gpu/drm/virtio/virtgpu_display.c
+@@ -26,6 +26,7 @@
+  */
+ 
+ #include <drm/drm_atomic_helper.h>
++#include <drm/drm_blend.h>
+ #include <drm/drm_damage_helper.h>
+ #include <drm/drm_edid.h>
+ #include <drm/drm_fourcc.h>
+@@ -130,6 +131,10 @@ static void virtio_gpu_crtc_atomic_flush(struct drm_crtc *crtc,
+ 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state,
+ 									  crtc);
+ 	struct virtio_gpu_output *output = drm_crtc_to_virtio_gpu_output(crtc);
++	struct virtio_gpu_device *vgdev = crtc->dev->dev_private;
++
++	if (vgdev->has_uml_layers)
++		virtio_gpu_planes_flush(output, state);
+ 
+ 	/*
+ 	 * virtio-gpu can't do modeset and plane update operations
+@@ -284,9 +289,23 @@ static int vgdev_output_init(struct virtio_gpu_device *vgdev, int index)
+ 	primary = virtio_gpu_plane_init(vgdev, DRM_PLANE_TYPE_PRIMARY, index);
+ 	if (IS_ERR(primary))
+ 		return PTR_ERR(primary);
+-	cursor = virtio_gpu_plane_init(vgdev, DRM_PLANE_TYPE_CURSOR, index);
+-	if (IS_ERR(cursor))
+-		return PTR_ERR(cursor);
++	if (vgdev->has_uml_layers) {
++		int i;
++
++		cursor = NULL;
++		for (i = 1; i < VIRTIO_GPU_UML_LAYERS; i++) {
++			struct drm_plane *overlay =
++				virtio_gpu_plane_init(vgdev, DRM_PLANE_TYPE_OVERLAY, index);
++
++			if (IS_ERR(overlay))
++				return PTR_ERR(overlay);
++			drm_plane_create_zpos_immutable_property(overlay, i);
++		}
++	} else {
++		cursor = virtio_gpu_plane_init(vgdev, DRM_PLANE_TYPE_CURSOR, index);
++		if (IS_ERR(cursor))
++			return PTR_ERR(cursor);
++	}
+ 	drm_crtc_init_with_planes(dev, crtc, primary, cursor,
+ 				  &virtio_gpu_crtc_funcs, NULL);
+ 	drm_crtc_helper_add(crtc, &virtio_gpu_crtc_helper_funcs);
+--- a/drivers/gpu/drm/virtio/virtgpu_drv.c
++++ b/drivers/gpu/drm/virtio/virtgpu_drv.c
+@@ -192,6 +192,7 @@ static unsigned int features[] = {
+ 	VIRTIO_GPU_F_CONTEXT_INIT,
+ 	VIRTIO_GPU_F_UML_MEMORY_REPORT,
+ 	VIRTIO_GPU_F_UML_VIRGL_CTX_FENCE,
++	VIRTIO_GPU_F_UML_LAYERS,
+ #ifdef CONFIG_DRM_VIRTIO_GPU_UML_COLOR
+ 	VIRTIO_GPU_F_UML_COLOR,
+ 	VIRTIO_GPU_F_UML_SCANOUT_10BIT,
+--- a/drivers/gpu/drm/virtio/virtgpu_drv.h
++++ b/drivers/gpu/drm/virtio/virtgpu_drv.h
+@@ -47,6 +47,7 @@
+ #include <xen/xen.h>
+ 
+ #include "virtgpu_uml.h"
++#include "virtgpu_layers.h"
+ 
+ #define DRIVER_NAME "virtio_gpu"
+ #define DRIVER_DESC "virtio GPU"
+@@ -387,6 +388,7 @@ struct virtio_gpu_device {
+ 	bool has_context_init;
+ 	bool has_uml_memory_report;
+ 	bool has_uml_virgl_ctx_fence;
++	bool has_uml_layers;
+ 	bool has_uml_color;
+ 	bool has_uml_scanout_10bit;
+ 	struct virtio_shm_region host_visible_region;
+@@ -609,6 +611,10 @@ void virtio_gpu_modeset_fini(struct virtio_gpu_device *vgdev);
+ /* virtgpu_plane.c */
+ uint32_t virtio_gpu_translate_format(uint32_t drm_fourcc);
+ bool virtio_gpu_is_scanout_format(uint32_t drm_fourcc);
++void virtio_gpu_planes_flush(struct virtio_gpu_output *output,
++			     struct drm_atomic_state *state);
++void virtio_gpu_cmd_uml_set_layers(struct virtio_gpu_device *vgdev,
++				   const struct virtio_gpu_uml_set_layers *layers);
+ struct drm_plane *virtio_gpu_plane_init(struct virtio_gpu_device *vgdev,
+ 					enum drm_plane_type type,
+ 					int index);
+--- a/drivers/gpu/drm/virtio/virtgpu_kms.c
++++ b/drivers/gpu/drm/virtio/virtgpu_kms.c
+@@ -213,6 +213,9 @@ int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev)
+ 	if (virtio_has_feature(vgdev->vdev, VIRTIO_GPU_F_UML_VIRGL_CTX_FENCE))
+ 		vgdev->has_uml_virgl_ctx_fence = true;
+ 
++	if (virtio_has_feature(vgdev->vdev, VIRTIO_GPU_F_UML_LAYERS))
++		vgdev->has_uml_layers = true;
++
+ 	/*
+ 	 * The bits are in the feature table only when the option is on, and
+ 	 * asking the core about one that is not in it is a bug.
+@@ -235,10 +238,11 @@ int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev)
+ 		 vgdev->has_resource_blob ? '+' : '-',
+ 		 vgdev->has_host_visible ? '+' : '-');
+ 
+-	DRM_INFO("features: %ccontext_init %cmemory_report %cvirgl_ctx_fence\n",
++	DRM_INFO("features: %ccontext_init %cmemory_report %cvirgl_ctx_fence %clayers\n",
+ 		 vgdev->has_context_init ? '+' : '-',
+ 		 vgdev->has_uml_memory_report ? '+' : '-',
+-		 vgdev->has_uml_virgl_ctx_fence ? '+' : '-');
++		 vgdev->has_uml_virgl_ctx_fence ? '+' : '-',
++		 vgdev->has_uml_layers ? '+' : '-');
+ 	if (IS_ENABLED(CONFIG_DRM_VIRTIO_GPU_UML_COLOR))
+ 		DRM_INFO("features: %ccolor %cscanout_10bit\n",
+ 			 vgdev->has_uml_color ? '+' : '-',
+--- /dev/null
++++ b/drivers/gpu/drm/virtio/virtgpu_layers.h
+@@ -0,0 +1,50 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Several planes that the host puts together (VIRTIO_GPU_F_UML_LAYERS).
++ *
++ * A compositor whose windows do not fit the display's planes draws them into one
++ * picture itself, which costs it processor time for each. With this feature a scanout
++ * has VIRTIO_GPU_UML_LAYERS planes that scale and blend, and every commit sends one
++ * VIRTIO_GPU_CMD_UML_SET_LAYERS with all that is on the screen, from the lowest up.
++ * The host draws it with its GPU. The command takes the place of SET_SCANOUT and
++ * RESOURCE_FLUSH, and is ordered with the drawing before it as those are.
++ *
++ * Ouncarium's own, beside the bits and numbers of virtgpu_uml.h: bit 19, which
++ * upstream does not use either. The device's side is runtime/devices/gpu.cpp.
++ */
++#ifndef VIRTGPU_LAYERS_H
++#define VIRTGPU_LAYERS_H
++
++#include <linux/types.h>
++#include <linux/virtio_gpu.h>
++
++#define VIRTIO_GPU_F_UML_LAYERS 19
++#define VIRTIO_GPU_CMD_UML_SET_LAYERS 0x0f10
++#define VIRTIO_GPU_UML_LAYERS 8
++
++/* How a layer's pixels go over what is below. */
++#define VIRTIO_GPU_UML_BLEND_NONE 0
++#define VIRTIO_GPU_UML_BLEND_PREMULTIPLIED 1
++#define VIRTIO_GPU_UML_BLEND_COVERAGE 2
++
++struct virtio_gpu_uml_layer {
++	__le32 resource_id;
++	__le32 blend;
++	/* Of the resource, in 1/65536 pixels. */
++	__le32 src_x, src_y, src_w, src_h;
++	/* On the screen; the first two may be negative. */
++	__le32 dst_x, dst_y, dst_w, dst_h;
++	/* 0xffff is opaque. */
++	__le32 alpha;
++	__le32 padding;
++};
++
++struct virtio_gpu_uml_set_layers {
++	struct virtio_gpu_ctrl_hdr hdr;
++	__le32 scanout_id;
++	__le32 count;
++	__le32 width, height;
++	struct virtio_gpu_uml_layer layers[VIRTIO_GPU_UML_LAYERS];
++};
++
++#endif /* VIRTGPU_LAYERS_H */
+--- a/drivers/gpu/drm/virtio/virtgpu_plane.c
++++ b/drivers/gpu/drm/virtio/virtgpu_plane.c
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include <drm/drm_atomic_helper.h>
++#include <drm/drm_blend.h>
+ #include <drm/drm_damage_helper.h>
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_gem_atomic_helper.h>
+@@ -136,6 +137,7 @@ static int virtio_gpu_plane_atomic_check(struct drm_plane *plane,
+ 										 plane);
+ 	struct drm_plane_state *old_plane_state = drm_atomic_get_old_plane_state(state,
+ 										 plane);
++	struct virtio_gpu_device *vgdev = plane->dev->dev_private;
+ 	bool is_cursor = plane->type == DRM_PLANE_TYPE_CURSOR;
+ 	struct drm_crtc_state *crtc_state;
+ 	int ret;
+@@ -156,6 +158,12 @@ static int virtio_gpu_plane_atomic_check(struct drm_plane *plane,
+ 	if (IS_ERR(crtc_state))
+ 		return PTR_ERR(crtc_state);
+ 
++	/* The host's GPU scales by whatever is asked for. */
++	if (vgdev->has_uml_layers)
++		return drm_atomic_helper_check_plane_state(new_plane_state,
++							   crtc_state, 1,
++							   INT_MAX, true, true);
++
+ 	ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
+ 						  DRM_PLANE_NO_SCALING,
+ 						  DRM_PLANE_NO_SCALING,
+@@ -341,6 +349,70 @@ static void virtio_gpu_primary_plane_update(struct drm_plane *plane,
+ 				  rect.y2 - rect.y1);
+ }
+ 
++/* With layers, a plane has nothing to say by itself: see virtio_gpu_planes_flush(). */
++static void virtio_gpu_layer_plane_update(struct drm_plane *plane,
++					  struct drm_atomic_state *state)
++{
++	struct virtio_gpu_device *vgdev = plane->dev->dev_private;
++	struct drm_rect all;
++
++	if (!plane->state->fb || !plane->state->visible ||
++	    !gem_to_virtio_gpu_obj(plane->state->fb->obj[0])->dumb)
++		return;
++	drm_rect_init(&all, 0, 0, plane->state->fb->width,
++		      plane->state->fb->height);
++	virtio_gpu_update_dumb_bo(vgdev, plane->state, &all);
++}
++
++/* The planes come in the order of their zpos, which is that of their creation. */
++void virtio_gpu_planes_flush(struct virtio_gpu_output *output,
++			     struct drm_atomic_state *state)
++{
++	struct drm_crtc *crtc = &output->crtc;
++	struct virtio_gpu_device *vgdev = crtc->dev->dev_private;
++	struct virtio_gpu_uml_set_layers all = {
++		.hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_UML_SET_LAYERS),
++		.scanout_id = cpu_to_le32(output->index),
++		.width = cpu_to_le32(crtc->state->mode.hdisplay),
++		.height = cpu_to_le32(crtc->state->mode.vdisplay),
++	};
++	struct drm_plane *plane;
++	unsigned int count = 0;
++
++	if (!crtc->state->active)
++		return;
++	drm_atomic_crtc_for_each_plane(plane, crtc) {
++		const struct drm_plane_state *now = plane->state;
++		struct virtio_gpu_uml_layer *layer = &all.layers[count];
++
++		if (!now->fb || !now->visible || count == VIRTIO_GPU_UML_LAYERS)
++			continue;
++		++count;
++		layer->resource_id = cpu_to_le32(
++			gem_to_virtio_gpu_obj(now->fb->obj[0])->hw_res_handle);
++		if (!now->fb->format->has_alpha ||
++		    now->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE)
++			layer->blend = cpu_to_le32(VIRTIO_GPU_UML_BLEND_NONE);
++		else if (now->pixel_blend_mode == DRM_MODE_BLEND_COVERAGE)
++			layer->blend = cpu_to_le32(VIRTIO_GPU_UML_BLEND_COVERAGE);
++		else
++			layer->blend = cpu_to_le32(VIRTIO_GPU_UML_BLEND_PREMULTIPLIED);
++		/* As asked for, not as cut to the screen: the host cuts more exactly. */
++		layer->src_x = cpu_to_le32(now->src_x);
++		layer->src_y = cpu_to_le32(now->src_y);
++		layer->src_w = cpu_to_le32(now->src_w);
++		layer->src_h = cpu_to_le32(now->src_h);
++		layer->dst_x = cpu_to_le32(now->crtc_x);
++		layer->dst_y = cpu_to_le32(now->crtc_y);
++		layer->dst_w = cpu_to_le32(now->crtc_w);
++		layer->dst_h = cpu_to_le32(now->crtc_h);
++		layer->alpha = cpu_to_le32(now->alpha);
++	}
++	all.count = cpu_to_le32(count);
++	virtio_gpu_cmd_uml_set_layers(vgdev, &all);
++	virtio_gpu_notify(vgdev);
++}
++
+ static int virtio_gpu_prepare_imported_obj(struct drm_plane *plane,
+ 					   struct drm_plane_state *new_state,
+ 					   struct drm_gem_object *obj)
+@@ -399,7 +471,7 @@ static int virtio_gpu_plane_prepare_fb(struct drm_plane *plane,
+ 
+ 	drm_gem_plane_helper_prepare_fb(plane, new_state);
+ 
+-	if (!bo || (plane->type == DRM_PLANE_TYPE_PRIMARY && !bo->guest_blob))
++	if (!bo || (plane->type != DRM_PLANE_TYPE_CURSOR && !bo->guest_blob))
+ 		return 0;
+ 
+ 	obj = new_state->fb->obj[0];
+@@ -605,6 +677,13 @@ static const struct drm_plane_helper_funcs virtio_gpu_primary_helper_funcs = {
+ 	.panic_flush		= virtio_panic_flush,
+ };
+ 
++static const struct drm_plane_helper_funcs virtio_gpu_layer_helper_funcs = {
++	.prepare_fb		= virtio_gpu_plane_prepare_fb,
++	.cleanup_fb		= virtio_gpu_plane_cleanup_fb,
++	.atomic_check		= virtio_gpu_plane_atomic_check,
++	.atomic_update		= virtio_gpu_layer_plane_update,
++};
++
+ static const struct drm_plane_helper_funcs virtio_gpu_cursor_helper_funcs = {
+ 	.prepare_fb		= virtio_gpu_plane_prepare_fb,
+ 	.cleanup_fb		= virtio_gpu_plane_cleanup_fb,
+@@ -631,7 +710,8 @@ struct drm_plane *virtio_gpu_plane_init(struct virtio_gpu_device *vgdev,
+ 	} else {
+ 		formats = virtio_gpu_formats;
+ 		nformats = ARRAY_SIZE(virtio_gpu_formats);
+-		funcs = &virtio_gpu_primary_helper_funcs;
++		funcs = vgdev->has_uml_layers ? &virtio_gpu_layer_helper_funcs :
++						&virtio_gpu_primary_helper_funcs;
+ 		if (vgdev->has_uml_scanout_10bit) {
+ 			memcpy(wide_formats, formats, sizeof(virtio_gpu_formats));
+ 			nformats = virtio_gpu_color_add_plane_formats(vgdev,
+@@ -651,6 +731,15 @@ struct drm_plane *virtio_gpu_plane_init(struct virtio_gpu_device *vgdev,
+ 
+ 	if (type == DRM_PLANE_TYPE_PRIMARY)
+ 		drm_plane_enable_fb_damage_clips(plane);
++	if (vgdev->has_uml_layers) {
++		if (type == DRM_PLANE_TYPE_PRIMARY)
++			drm_plane_create_zpos_immutable_property(plane, 0);
++		drm_plane_create_alpha_property(plane);
++		drm_plane_create_blend_mode_property(plane,
++			BIT(DRM_MODE_BLEND_PIXEL_NONE) |
++			BIT(DRM_MODE_BLEND_PREMULTI) |
++			BIT(DRM_MODE_BLEND_COVERAGE));
++	}
+ 
+ 	return plane;
+ }
+--- a/drivers/gpu/drm/virtio/virtgpu_vq.c
++++ b/drivers/gpu/drm/virtio/virtgpu_vq.c
+@@ -1144,6 +1144,25 @@ int virtio_gpu_cmd_uml_set_scanout_description(struct virtio_gpu_device *vgdev,
+ 	return virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+ }
+ 
++void virtio_gpu_cmd_uml_set_layers(struct virtio_gpu_device *vgdev,
++				   const struct virtio_gpu_uml_set_layers *layers)
++{
++	const size_t head = offsetof(struct virtio_gpu_uml_set_layers, layers);
++	const size_t size = le32_to_cpu(layers->count) * sizeof(layers->layers[0]);
++	struct virtio_gpu_vbuffer *vbuf;
++	void *cmd_p;
++
++	/* The layers do not fit where a command usually goes. */
++	cmd_p = virtio_gpu_alloc_cmd(vgdev, &vbuf, head);
++	memcpy(cmd_p, layers, head);
++	if (size) {
++		vbuf->data_buf = kmemdup(layers->layers, size,
++					 GFP_KERNEL | __GFP_NOFAIL);
++		vbuf->data_size = size;
++	}
++	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
++}
++
+ int virtio_gpu_cmd_get_capset(struct virtio_gpu_device *vgdev,
+ 			      int idx, int version,
+ 			      struct virtio_gpu_drv_cap_cache **cache_p)

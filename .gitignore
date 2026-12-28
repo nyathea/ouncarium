@@ -1,0 +1,6 @@
+/build/
+/ai-refs/
+/CLAUDE.md
+/.claude/
+.DS_Store
+__pycache__/

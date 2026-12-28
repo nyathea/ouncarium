@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "runtime/venus/borrow.hpp"
+
+#include "runtime/kernel/lending.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <vector>
+
+#include <switch.h>
+
+namespace ouncarium::venus {
+namespace {
+
+constexpr std::size_t large = std::size_t{4} << 20;
+/* The driver aligns its blocks itself and asks for that much more, or for more than that.
+ * Borrowed memory is aligned to this already. */
+constexpr std::size_t alignment = std::size_t{64} << 10;
+
+thread_local bool borrowing;
+
+/* Memory for which the kernel did not turn the CPU's cache off. That is right for memory which
+ * only the GPU sees, once nothing of it is in the cache. */
+struct Cached final {
+	std::mutex mutex;
+	std::vector<const void *> blocks;
+};
+Cached &cached()
+{
+	[[clang::no_destroy]] static Cached made;
+	return made;
+}
+
+} // namespace
+
+std::size_t smallest_borrowed(bool visible) noexcept
+{
+	/* NVKMD_NVGPU_NATIVE_CHUNK_B; and what has a segment of its own. */
+	return visible ? (std::size_t{8} << 20) + 1 : large;
+}
+
+bool can_borrow_visible() noexcept
+{
+	static std::mutex mutex;
+	static bool known, can;
+	const std::lock_guard lock{mutex};
+	if (known)
+		return can;
+	/* Linux may have none just now, which says nothing about the next time. */
+	if (!lending::prepare(lending::piece, true))
+		return false;
+	std::byte *const memory = lending::take(lending::piece);
+	if (memory == nullptr)
+		return false;
+	known = true;
+	can = [memory] {
+		const Result on = svcSetMemoryAttribute(memory, lending::piece, MemAttr_IsUncached,
+			MemAttr_IsUncached);
+		const Result off = R_SUCCEEDED(on) ?
+			svcSetMemoryAttribute(memory, lending::piece, MemAttr_IsUncached, 0) : 0;
+		MemoryInfo info{};
+		u32 page{};
+		(void)svcQueryMemory(&info, &page, reinterpret_cast<u64>(memory));
+		(void)std::fprintf(stderr, "lending: Linux's RAM without the CPU's cache: %#x, back: %#x "
+			"(0 and 0 are right); kind %#x, attributes %#x, access %u\n", on, off, info.type,
+			info.attr, info.perm);
+		if (R_SUCCEEDED(off))
+			(void)lending::give(memory);
+		return R_SUCCEEDED(on) && R_SUCCEEDED(off);
+	}();
+	return can;
+}
+
+Borrowing::Borrowing() noexcept
+{
+	borrowing = true;
+}
+
+Borrowing::~Borrowing()
+{
+	borrowing = false;
+}
+
+} // namespace ouncarium::venus
+
+/* What the driver calls. */
+extern "C" {
+
+void *ouncarium_gpu_malloc(std::size_t size)
+{
+	using namespace ouncarium;
+	if (venus::borrowing && size >= venus::large + venus::alignment)
+		if (void *const memory = lending::take(size - venus::alignment); memory != nullptr)
+			return memory;
+	return std::malloc(size);
+}
+
+void ouncarium_gpu_free(void *memory)
+{
+	if (memory != nullptr && !ouncarium::lending::give(memory))
+		std::free(memory);
+}
+
+/* The driver wants its own memory to be the heap's. The GPU takes this kind too, which the test
+ * of the graphics shows (borrow_check.cpp). */
+Result ouncarium_gpu_query(MemoryInfo *info, u32 *page, u64 address)
+{
+	using namespace ouncarium;
+	const Result result = svcQueryMemory(info, page, address);
+	const auto kind = info->type & MemState_Type;
+	if (R_FAILED(result) || (kind != MemType_CodeMutable && kind != MemType_ModuleCodeMutable))
+		return result;
+	const auto *const memory = reinterpret_cast<const void *>(address);
+	if (!lending::is_lent(memory))
+		return result;
+	info->type = (info->type & ~static_cast<u32>(MemState_Type)) | MemType_Heap;
+	auto &cached = venus::cached();
+	const std::lock_guard lock{cached.mutex};
+	if (std::ranges::find(cached.blocks, memory) != cached.blocks.end())
+		info->attr |= MemAttr_IsUncached;
+	return result;
+}
+
+Result ouncarium_gpu_attribute(void *memory, u64 size, u32 mask, u32 value)
+{
+	using namespace ouncarium;
+	auto &cached = venus::cached();
+	if (value == 0) {
+		const std::lock_guard lock{cached.mutex};
+		if (std::erase(cached.blocks, memory) != 0) {
+			armDCacheFlush(memory, size);
+			return 0;
+		}
+	}
+	const Result result = svcSetMemoryAttribute(memory, size, mask, value);
+	/* Only for memory that no program sees: can_borrow_visible() says no otherwise. */
+	if (R_SUCCEEDED(result) || value == 0 || !lending::is_lent(memory))
+		return result;
+	armDCacheFlush(memory, size);
+	const std::lock_guard lock{cached.mutex};
+	cached.blocks.push_back(memory);
+	return 0;
+}
+
+} // extern "C"

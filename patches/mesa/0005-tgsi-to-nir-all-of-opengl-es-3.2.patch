@@ -1,0 +1,2003 @@
+diff --git a/src/gallium/auxiliary/nir/tgsi_to_nir.c b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+index fc917f2..4c8215e 100644
+--- a/src/gallium/auxiliary/nir/tgsi_to_nir.c
++++ b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+@@ -34,6 +34,7 @@
+ #include "compiler/nir/nir_control_flow.h"
+ #include "compiler/nir/nir_builder.h"
+ #include "compiler/nir/nir_serialize.h"
++#include "compiler/nir/nir_xfb_info.h"
+ #include "compiler/shader_enums.h"
+ 
+ #include "tgsi_to_nir.h"
+@@ -41,6 +42,8 @@
+ #include "tgsi/tgsi_dump.h"
+ #include "tgsi/tgsi_info.h"
+ #include "tgsi/tgsi_scan.h"
++#include "tgsi/tgsi_strings.h"
++#include "util/u_prim.h"
+ #include "tgsi/tgsi_from_mesa.h"
+ 
+ #define SWIZ(X, Y, Z, W) (unsigned[4]){      \
+@@ -58,6 +61,10 @@ struct ttn_reg_info {
+    int offset;
+ };
+ 
++struct ttn_range {
++   unsigned first, last;
++};
++
+ struct ttn_compile {
+    union tgsi_full_token *token;
+    nir_builder build;
+@@ -70,7 +77,14 @@ struct ttn_compile {
+    unsigned num_samp_types;
+    nir_alu_type *samp_types;
+ 
+-   nir_def *addr_reg;
++   nir_def *addr_regs[4];
++
++   /* The registers that were declared together with this one. */
++   struct ttn_range *input_ranges;
++   struct ttn_range *output_ranges;
++
++   /* What DCL IMAGE says. */
++   struct tgsi_declaration_image image_decls[PIPE_MAX_SHADER_IMAGES];
+ 
+    nir_variable **inputs;
+    nir_variable **outputs;
+@@ -87,6 +101,7 @@ struct ttn_compile {
+    nir_variable *input_var_position;
+    nir_variable *input_var_point;
+    nir_variable *clipdist;
++   nir_variable *clipdist_in;
+ 
+    /* How many TGSI_FILE_IMMEDIATE vec4s have been parsed so far. */
+    unsigned next_imm;
+@@ -104,6 +119,17 @@ struct ttn_compile {
+ #define ttn_channel(b, src, swiz) \
+    nir_channel(b, src, TGSI_SWIZZLE_##swiz)
+ 
++/* What a guest asks for and this does not know gives a wrong picture, but does not
++ * end the program.
++ */
++static void
++ttn_unsupported(const char *what, const char *name)
++{
++   static int said = 0;
++   if (p_atomic_inc_return(&said) <= 50)
++      fprintf(stderr, "tgsi_to_nir: %s %s is not supported\n", what, name);
++}
++
+ static gl_varying_slot
+ tgsi_varying_semantic_to_slot(unsigned semantic, unsigned index)
+ {
+@@ -153,12 +179,185 @@ tgsi_varying_semantic_to_slot(unsigned semantic, unsigned index)
+       return VARYING_SLOT_TESS_LEVEL_INNER;
+    case TGSI_SEMANTIC_TESSOUTER:
+       return VARYING_SLOT_TESS_LEVEL_OUTER;
++   case TGSI_SEMANTIC_PATCH:
++      assert(index < 32);
++      return VARYING_SLOT_PATCH0 + index;
+    default:
+       fprintf(stderr, "Bad TGSI semantic: %d/%d\n", semantic, index);
+       abort();
+    }
+ }
+ 
++static bool
++ttn_semantic_is_patch(unsigned semantic)
++{
++   return semantic == TGSI_SEMANTIC_PATCH ||
++          semantic == TGSI_SEMANTIC_TESSINNER ||
++          semantic == TGSI_SEMANTIC_TESSOUTER;
++}
++
++static bool
++type_is_clip_slot(unsigned slot)
++{
++   return slot == VARYING_SLOT_CLIP_DIST0 || slot == VARYING_SLOT_CLIP_DIST1;
++}
++
++/* Clip distances come first, cull distances after them, in the same registers. */
++static unsigned
++ttn_clip_size(const struct ttn_compile *c)
++{
++   return c->build.shader->info.clip_distance_array_size +
++          c->build.shader->info.cull_distance_array_size;
++}
++
++/* Everything but colors, depth and so on between two stages: the variable for one
++ * vec4 register. Each has its own location, however the registers were declared, so
++ * that both sides always agree.
++ */
++static nir_variable *
++ttn_varying(struct ttn_compile *c, nir_variable_mode mode, unsigned idx,
++            unsigned semantic, unsigned index)
++{
++   nir_shader *s = c->build.shader;
++   const bool input = mode == nir_var_shader_in;
++   const bool patch = ttn_semantic_is_patch(semantic);
++   const unsigned slot = tgsi_varying_semantic_to_slot(semantic, index);
++   const struct glsl_type *type = glsl_vec4_type();
++   bool compact = false;
++
++   switch (slot) {
++   case VARYING_SLOT_FOGC:
++   case VARYING_SLOT_PSIZ:
++      type = glsl_float_type();
++      break;
++   case VARYING_SLOT_LAYER:
++   case VARYING_SLOT_VIEWPORT:
++   case VARYING_SLOT_PRIMITIVE_ID:
++      type = glsl_int_type();
++      break;
++   case VARYING_SLOT_TESS_LEVEL_OUTER:
++      type = glsl_array_type(glsl_float_type(), 4, sizeof(float));
++      compact = true;
++      break;
++   case VARYING_SLOT_TESS_LEVEL_INNER:
++      type = glsl_array_type(glsl_float_type(), 2, sizeof(float));
++      compact = true;
++      break;
++   case VARYING_SLOT_CLIP_DIST0:
++   case VARYING_SLOT_CLIP_DIST1:
++      if (!s->options->compact_arrays)
++         break;
++      /* Both registers are one array. */
++      nir_variable **both = input ? &c->clipdist_in : &c->clipdist;
++      if (*both)
++         return *both;
++      unsigned size = ttn_clip_size(c);
++      type = glsl_array_type(glsl_float_type(), size ? size : 8, sizeof(float));
++      compact = true;
++      break;
++   default:
++      break;
++   }
++
++   if (!patch) {
++      if (s->info.stage == MESA_SHADER_GEOMETRY && input)
++         type = glsl_array_type(type, s->info.gs.vertices_in, 0);
++      else if (s->info.stage == MESA_SHADER_TESS_CTRL && !input)
++         type = glsl_array_type(type, s->info.tess.tcs_vertices_out, 0);
++      else if ((s->info.stage == MESA_SHADER_TESS_CTRL ||
++                s->info.stage == MESA_SHADER_TESS_EVAL) && input)
++         type = glsl_array_type(type, 32, 0);
++   }
++
++   nir_variable *var = nir_variable_create_zeroed(s);
++   var->type = type;
++   var->data.mode = mode;
++   var->data.read_only = input;
++   var->data.driver_location = idx;
++   var->data.location = slot;
++   if (compact && (slot == VARYING_SLOT_CLIP_DIST1))
++      var->data.location = VARYING_SLOT_CLIP_DIST0;
++   var->data.compact = compact;
++   var->data.patch = patch;
++   nir_variable_set_namef(s, var, input ? "in_%d" : "out_%d", idx);
++   nir_shader_add_variable(s, var);
++
++   if (type_is_clip_slot(slot) && compact)
++      *(input ? &c->clipdist_in : &c->clipdist) = var;
++
++   if (var->data.location < 64) {
++      if (input)
++         s->info.inputs_read |= BITFIELD64_BIT(var->data.location);
++      else
++         s->info.outputs_written |= BITFIELD64_BIT(var->data.location);
++   }
++   return var;
++}
++
++/* One register of it. `vertex` is NULL for what a patch or a primitive has once. */
++static nir_def *
++ttn_load_varying(struct ttn_compile *c, nir_variable *var, unsigned semantic,
++                 unsigned index, nir_def *vertex)
++{
++   nir_builder *b = &c->build;
++   nir_deref_instr *deref = nir_build_deref_var(b, var);
++   const struct glsl_type *type = var->type;
++
++   if (glsl_type_is_array(type) &&
++       (!var->data.compact || glsl_type_is_array(glsl_get_array_element(type)))) {
++      deref = nir_build_deref_array(b, deref, vertex ? vertex : nir_imm_int(b, 0));
++      type = glsl_get_array_element(type);
++   }
++
++   if (var->data.compact) {
++      const unsigned first = semantic == TGSI_SEMANTIC_CLIPDIST ? index * 4 : 0;
++      nir_def *channels[4];
++      for (unsigned i = 0; i < 4; i++) {
++         channels[i] = first + i < glsl_get_length(type) ?
++            nir_load_deref(b, nir_build_deref_array_imm(b, deref, first + i)) :
++            nir_imm_float(b, 0.0);
++      }
++      return nir_vec(b, channels, 4);
++   }
++
++   nir_def *value = nir_load_deref(b, deref);
++   if (value->num_components == 1)
++      value = nir_vec4(b, value, nir_imm_int(b, 0), nir_imm_int(b, 0),
++                       type == glsl_float_type() ? nir_imm_float(b, 1.0)
++                                                 : nir_imm_int(b, 1));
++   return value;
++}
++
++static void
++ttn_store_varying(struct ttn_compile *c, nir_variable *var, unsigned semantic,
++                  unsigned index, nir_def *vertex, nir_def *value,
++                  unsigned mask)
++{
++   nir_builder *b = &c->build;
++   nir_deref_instr *deref = nir_build_deref_var(b, var);
++   const struct glsl_type *type = var->type;
++
++   if (glsl_type_is_array(type) &&
++       (!var->data.compact || glsl_type_is_array(glsl_get_array_element(type)))) {
++      deref = nir_build_deref_array(b, deref, vertex ? vertex : nir_imm_int(b, 0));
++      type = glsl_get_array_element(type);
++   }
++
++   if (var->data.compact) {
++      const unsigned first = semantic == TGSI_SEMANTIC_CLIPDIST ? index * 4 : 0;
++      for (unsigned i = 0; i < 4; i++) {
++         if ((mask & BITFIELD_BIT(i)) && first + i < glsl_get_length(type))
++            nir_store_deref(b, nir_build_deref_array_imm(b, deref, first + i),
++                            nir_channel(b, value, i), 1);
++      }
++   } else if (glsl_type_is_scalar(type)) {
++      if (mask & 1)
++         nir_store_deref(b, deref, nir_channel(b, value, 0), 1);
++   } else {
++      nir_store_deref(b, deref, value, mask);
++   }
++}
++
+ static enum gl_frag_depth_layout
+ ttn_get_depth_layout(unsigned tgsi_fs_depth_layout)
+ {
+@@ -232,13 +431,19 @@ ttn_emit_declaration(struct ttn_compile *c)
+          }
+       }
+    } else if (file == TGSI_FILE_ADDRESS) {
+-      c->addr_reg = nir_decl_reg(b, 4, 32, 0);
++      for (i = decl->Range.First;
++           i <= decl->Range.Last && i < ARRAY_SIZE(c->addr_regs); i++)
++         c->addr_regs[i] = nir_decl_reg(b, 4, 32, 0);
+    } else if (file == TGSI_FILE_SYSTEM_VALUE) {
+       /* Nothing to record for system values. */
+    } else if (file == TGSI_FILE_BUFFER) {
+       /* Nothing to record for buffers. */
+    } else if (file == TGSI_FILE_IMAGE) {
+-      /* Nothing to record for images. */
++      for (i = decl->Range.First;
++           i <= decl->Range.Last && i < ARRAY_SIZE(c->image_decls); i++)
++         c->image_decls[i] = decl->Image;
++   } else if (file == TGSI_FILE_MEMORY) {
++      /* Nothing to record for shared memory. */
+    } else if (file == TGSI_FILE_SAMPLER) {
+       /* Nothing to record for samplers. */
+    } else if (file == TGSI_FILE_SAMPLER_VIEW) {
+@@ -282,13 +487,39 @@ ttn_emit_declaration(struct ttn_compile *c)
+          return;
+       }
+ 
+-      if ((file == TGSI_FILE_INPUT) || (file == TGSI_FILE_OUTPUT)) {
+-         is_array = (is_array && decl->Declaration.Array &&
+-                     (decl->Array.ArrayID != 0));
+-      }
++      /* Inputs and outputs have a variable for each register. */
++      if ((file == TGSI_FILE_INPUT) || (file == TGSI_FILE_OUTPUT))
++         is_array = false;
+ 
+       for (i = 0; i < array_size; i++) {
+          unsigned idx = decl->Range.First + i;
++
++         if (file == TGSI_FILE_INPUT || file == TGSI_FILE_OUTPUT) {
++            struct ttn_range *range = file == TGSI_FILE_INPUT ?
++               &c->input_ranges[idx] : &c->output_ranges[idx];
++            range->first = decl->Range.First;
++            range->last = decl->Range.Last;
++
++            const unsigned name = decl->Semantic.Name;
++            const unsigned index = decl->Semantic.Index + i;
++            if (file == TGSI_FILE_INPUT &&
++                c->scan->processor != MESA_SHADER_VERTEX &&
++                c->scan->processor != MESA_SHADER_FRAGMENT) {
++               if (c->scan->processor == MESA_SHADER_GEOMETRY &&
++                   name == TGSI_SEMANTIC_PRIMID)
++                  continue; /* a system value */
++               c->inputs[idx] = ttn_varying(c, nir_var_shader_in, idx, name, index);
++               continue;
++            }
++            if (file == TGSI_FILE_OUTPUT &&
++                c->scan->processor != MESA_SHADER_FRAGMENT) {
++               c->outputs[idx] = ttn_varying(c, nir_var_shader_out, idx, name, index);
++               if (c->scan->processor != MESA_SHADER_TESS_CTRL)
++                  c->output_regs[idx].reg = nir_decl_reg(b, 4, 32, 0);
++               continue;
++            }
++         }
++
+          nir_variable *var = nir_variable_create_zeroed(b->shader);
+ 
+          var->data.driver_location = idx;
+@@ -329,10 +560,24 @@ ttn_emit_declaration(struct ttn_compile *c)
+                      var->data.location = VARYING_SLOT_PNTC;
+                   }
+                   c->input_var_point = var;
++               } else if (decl->Semantic.Name == TGSI_SEMANTIC_CLIPDIST &&
++                          b->shader->options->compact_arrays) {
++                  c->inputs[idx] =
++                     ttn_varying(c, nir_var_shader_in, idx, TGSI_SEMANTIC_CLIPDIST,
++                                 decl->Semantic.Index + i);
++                  continue;
+                } else {
+                   var->data.location =
+                      tgsi_varying_semantic_to_slot(decl->Semantic.Name,
+-                                                   decl->Semantic.Index);
++                                                   decl->Semantic.Index + i);
++                  if (var->data.location == VARYING_SLOT_PRIMITIVE_ID ||
++                      var->data.location == VARYING_SLOT_LAYER ||
++                      var->data.location == VARYING_SLOT_VIEWPORT)
++                     var->type = glsl_int_type();
++                  var->data.centroid =
++                     decl->Interp.Location == TGSI_INTERPOLATE_LOC_CENTROID;
++                  var->data.sample =
++                     decl->Interp.Location == TGSI_INTERPOLATE_LOC_SAMPLE;
+                }
+             } else {
+                assert(!decl->Declaration.Semantic);
+@@ -342,108 +587,62 @@ ttn_emit_declaration(struct ttn_compile *c)
+             var->data.interpolation =
+                ttn_translate_interp_mode(decl->Interp.Interpolate);
+ 
++            if (glsl_type_is_integer(var->type))
++               var->data.interpolation = INTERP_MODE_FLAT;
++
+             c->inputs[idx] = var;
+ 
+-            for (int i = 0; i < array_size; i++)
+-               b->shader->info.inputs_read |= 1ull << (var->data.location + i);
++            b->shader->info.inputs_read |= 1ull << var->data.location;
+ 
+             break;
+          case TGSI_FILE_OUTPUT: {
++            /* Fragment shaders only. */
+             int semantic_name = decl->Semantic.Name;
+-            int semantic_index = decl->Semantic.Index;
++            int semantic_index = decl->Semantic.Index + i;
+             /* Since we can't load from outputs in the IR, we make temporaries
+              * for the outputs and emit stores to the real outputs at the end of
+              * the shader.
+              */
+-            nir_def *reg = nir_decl_reg(b, 4, 32,
+-                                            is_array ? array_size : 0);
+-
+             var->data.mode = nir_var_shader_out;
+             nir_variable_set_namef(b->shader, var, "out_%d", idx);
+             var->data.index = 0;
+             var->data.interpolation =
+                ttn_translate_interp_mode(decl->Interp.Interpolate);
+-            var->data.patch = semantic_name == TGSI_SEMANTIC_TESSINNER ||
+-                              semantic_name == TGSI_SEMANTIC_TESSOUTER ||
+-                              semantic_name == TGSI_SEMANTIC_PATCH;
+-
+-            if (c->scan->processor == MESA_SHADER_FRAGMENT) {
+-               switch (semantic_name) {
+-               case TGSI_SEMANTIC_COLOR: {
+-                  /* TODO tgsi loses some information, so we cannot
+-                   * actually differentiate here between DSB and MRT
+-                   * at this point.  But so far no drivers using tgsi-
+-                   * to-nir support dual source blend:
+-                   */
+-                  bool dual_src_blend = false;
+-                  if (dual_src_blend && (semantic_index == 1)) {
+-                     var->data.location = FRAG_RESULT_DATA0;
+-                     var->data.index = 1;
+-                  } else {
+-                     if (c->scan->properties[TGSI_PROPERTY_FS_COLOR0_WRITES_ALL_CBUFS])
+-                        var->data.location = FRAG_RESULT_COLOR;
+-                     else
+-                        var->data.location = FRAG_RESULT_DATA0 + semantic_index;
+-                  }
+-                  break;
+-               }
+-               case TGSI_SEMANTIC_POSITION:
+-                  var->data.location = FRAG_RESULT_DEPTH;
+-                  var->type = glsl_float_type();
+-                  break;
+-               case TGSI_SEMANTIC_STENCIL:
+-                  var->data.location = FRAG_RESULT_STENCIL;
+-                  var->type = glsl_int_type();
+-                  break;
+-               case TGSI_SEMANTIC_SAMPLEMASK:
+-                  var->data.location = FRAG_RESULT_SAMPLE_MASK;
+-                  var->type = glsl_int_type();
+-                  break;
+-
+-               default:
+-                  fprintf(stderr, "Bad TGSI semantic: %d/%d\n",
+-                          decl->Semantic.Name, decl->Semantic.Index);
+-                  abort();
+-               }
+-            } else {
+-               var->data.location =
+-                  tgsi_varying_semantic_to_slot(semantic_name, semantic_index);
+-               if (var->data.location == VARYING_SLOT_FOGC ||
+-                   var->data.location == VARYING_SLOT_PSIZ) {
+-                  var->type = glsl_float_type();
+-               } else if (var->data.location == VARYING_SLOT_LAYER) {
+-                  var->type = glsl_int_type();
+-               } else if (b->shader->options->compact_arrays &&
+-                          var->data.location == VARYING_SLOT_CLIP_DIST0) {
+-                  var->type = glsl_array_type(glsl_float_type(),
+-                                              b->shader->info.clip_distance_array_size,
+-                                              sizeof(float));
+-                  c->clipdist = var;
+-               }
+-            }
+ 
+-            if (is_array) {
+-               unsigned j;
+-               for (j = 0; j < array_size; j++) {
+-                  c->output_regs[idx + j].offset = i + j;
+-                  c->output_regs[idx + j].reg = reg;
+-               }
+-            } else {
+-               c->output_regs[idx].offset = i;
+-               c->output_regs[idx].reg = reg;
++            switch (semantic_name) {
++            case TGSI_SEMANTIC_COLOR:
++               /* TGSI does not tell a second color for blending from a second
++                * target.
++                */
++               if (c->scan->properties[TGSI_PROPERTY_FS_COLOR0_WRITES_ALL_CBUFS])
++                  var->data.location = FRAG_RESULT_COLOR;
++               else
++                  var->data.location = FRAG_RESULT_DATA0 + semantic_index;
++               break;
++            case TGSI_SEMANTIC_POSITION:
++               var->data.location = FRAG_RESULT_DEPTH;
++               var->type = glsl_float_type();
++               break;
++            case TGSI_SEMANTIC_STENCIL:
++               var->data.location = FRAG_RESULT_STENCIL;
++               var->type = glsl_int_type();
++               break;
++            case TGSI_SEMANTIC_SAMPLEMASK:
++               var->data.location = FRAG_RESULT_SAMPLE_MASK;
++               var->type = glsl_int_type();
++               break;
++            default:
++               fprintf(stderr, "Bad TGSI semantic: %d/%d\n",
++                       decl->Semantic.Name, decl->Semantic.Index);
++               abort();
+             }
+ 
++            c->output_regs[idx].offset = 0;
++            c->output_regs[idx].reg = nir_decl_reg(b, 4, 32, 0);
+             c->outputs[idx] = var;
+-
+-            if (b->shader->options->compact_arrays && var->data.location == VARYING_SLOT_CLIP_DIST1) {
+-               /* ignore this entirely */
+-               continue;
+-            }
+-
+-            for (int i = 0; i < array_size; i++)
+-               b->shader->info.outputs_written |= 1ull << (var->data.location + i);
+-         }
++            b->shader->info.outputs_written |= 1ull << var->data.location;
+             break;
++         }
+          case TGSI_FILE_CONSTANT:
+             var->data.mode = nir_var_uniform;
+             nir_variable_set_namef(b->shader, var, "uniform_%d", idx);
+@@ -498,6 +697,66 @@ ttn_array_deref(struct ttn_compile *c, nir_variable *var, unsigned offset,
+    return nir_build_deref_array(&c->build, deref, index);
+ }
+ 
++static struct ttn_range
++ttn_io_range(struct ttn_compile *c, bool output, unsigned index)
++{
++   struct ttn_range range = output ? c->output_ranges[index] : c->input_ranges[index];
++   if (range.first != range.last)
++      return range;
++
++   /* An array whose elements were declared one by one. */
++   nir_variable **vars = output ? c->outputs : c->inputs;
++   const uint8_t *names = output ? c->scan->output_semantic_name :
++                                   c->scan->input_semantic_name;
++   const unsigned count = output ? c->build.shader->num_outputs :
++                                   c->build.shader->num_inputs;
++   while (range.first > 0 && vars[range.first - 1] &&
++          names[range.first - 1] == names[index])
++      range.first--;
++   while (range.last + 1 < count && vars[range.last + 1] &&
++          names[range.last + 1] == names[index])
++      range.last++;
++   return range;
++}
++
++static nir_def *
++ttn_vertex(struct ttn_compile *c, struct tgsi_dimension *dim,
++           struct tgsi_ind_register *dimind)
++{
++   if (!dim)
++      return NULL;
++   if (!dim->Indirect)
++      return nir_imm_int(&c->build, dim->Index);
++   return nir_iadd_imm(&c->build, ttn_src_for_indirect(c, dimind), dim->Index);
++}
++
++/* An input, or an output of a tessellation control shader. */
++static nir_def *
++ttn_load_io(struct ttn_compile *c, bool output, unsigned index,
++            struct tgsi_ind_register *indirect, struct tgsi_dimension *dim,
++            struct tgsi_ind_register *dimind)
++{
++   nir_builder *b = &c->build;
++   nir_variable **vars = output ? c->outputs : c->inputs;
++   const uint8_t *names = output ? c->scan->output_semantic_name :
++                                   c->scan->input_semantic_name;
++   const uint8_t *indices = output ? c->scan->output_semantic_index :
++                                     c->scan->input_semantic_index;
++   nir_def *vertex = ttn_vertex(c, dim, dimind);
++
++   if (!indirect)
++      return ttn_load_varying(c, vars[index], names[index], indices[index], vertex);
++
++   const struct ttn_range range = ttn_io_range(c, output, index);
++   nir_def *which = nir_iadd_imm(b, ttn_src_for_indirect(c, indirect), index);
++   nir_def *value = NULL;
++   for (unsigned i = range.first; i <= range.last; i++) {
++      nir_def *one = ttn_load_varying(c, vars[i], names[i], indices[i], vertex);
++      value = value ? nir_bcsel(b, nir_ieq_imm(b, which, i), one, value) : one;
++   }
++   return value;
++}
++
+ /* Special case: Turn the frontface varying into a load of the
+  * frontface variable, and create the vector as required by TGSI.
+  */
+@@ -569,7 +828,7 @@ ttn_src_for_file_and_index(struct ttn_compile *c, unsigned file, unsigned index,
+       break;
+ 
+    case TGSI_FILE_ADDRESS:
+-      src = nir_src_for_ssa(nir_load_reg(b, c->addr_reg));
++      src = nir_src_for_ssa(nir_load_reg(b, c->addr_regs[index]));
+       assert(!dim);
+       break;
+ 
+@@ -626,11 +885,66 @@ ttn_src_for_file_and_index(struct ttn_compile *c, unsigned file, unsigned index,
+          load = nir_load_sample_id(b);
+          b->shader->info.fs.uses_sample_shading = true;
+          break;
++      case TGSI_SEMANTIC_SAMPLEPOS:
++         load = nir_load_sample_pos(b);
++         b->shader->info.fs.uses_sample_shading = true;
++         break;
++      case TGSI_SEMANTIC_SAMPLEMASK:
++         load = nir_load_sample_mask_in(b);
++         break;
++      case TGSI_SEMANTIC_HELPER_INVOCATION:
++         load = nir_ineg(b, nir_b2i32(b, nir_load_helper_invocation(b, 1)));
++         break;
++      case TGSI_SEMANTIC_INVOCATIONID:
++         load = nir_load_invocation_id(b);
++         break;
++      case TGSI_SEMANTIC_PRIMID:
++         load = nir_load_primitive_id(b);
++         break;
++      case TGSI_SEMANTIC_TESSCOORD:
++         load = nir_load_tess_coord(b);
++         break;
++      case TGSI_SEMANTIC_VERTICESIN:
++         load = nir_load_patch_vertices_in(b);
++         break;
++      case TGSI_SEMANTIC_TESSINNER:
++      case TGSI_SEMANTIC_TESSOUTER: {
++         const unsigned name = c->scan->system_value_semantic_name[index];
++         if (b->shader->info.stage == MESA_SHADER_TESS_EVAL) {
++            const bool outer = name == TGSI_SEMANTIC_TESSOUTER;
++            nir_variable *var = nir_find_variable_with_location(
++               b->shader, nir_var_shader_in,
++               outer ? VARYING_SLOT_TESS_LEVEL_OUTER : VARYING_SLOT_TESS_LEVEL_INNER);
++            if (!var)
++               var = ttn_varying(c, nir_var_shader_in,
++                                 b->shader->num_inputs + outer, name, 0);
++            load = ttn_load_varying(c, var, name, 0, NULL);
++         } else {
++            load = name == TGSI_SEMANTIC_TESSOUTER ?
++               nir_load_tess_level_outer_default(b) :
++               nir_load_tess_level_inner_default(b);
++         }
++         break;
++      }
++      case TGSI_SEMANTIC_GRID_SIZE:
++         load = nir_load_num_workgroups(b);
++         break;
++      case TGSI_SEMANTIC_BASEINSTANCE:
++         load = nir_load_base_instance(b);
++         break;
++      case TGSI_SEMANTIC_DRAWID:
++         load = nir_load_draw_id(b);
++         break;
+       default:
+-         UNREACHABLE("bad system value");
++         ttn_unsupported("the system value",
++            tgsi_semantic_names[c->scan->system_value_semantic_name[index]]);
++         load = nir_imm_int(b, 0);
++         break;
+       }
+ 
+-      if (load->num_components == 2)
++      if (load->num_components == 1)
++         load = nir_replicate(b, load, 4);
++      else if (load->num_components == 2)
+          load = nir_swizzle(b, load, SWIZ(X, Y, Y, Y), 4);
+       else if (load->num_components == 3)
+          load = nir_swizzle(b, load, SWIZ(X, Y, Z, Z), 4);
+@@ -652,24 +966,25 @@ ttn_src_for_file_and_index(struct ttn_compile *c, unsigned file, unsigned index,
+           c->scan->input_semantic_name[index] == TGSI_SEMANTIC_PCOORD) {
+          assert(!c->cap_point_is_sysval && c->input_var_point);
+          return nir_src_for_ssa(nir_load_var(&c->build, c->input_var_point));
++      } else if (c->scan->processor == MESA_SHADER_GEOMETRY &&
++                 c->scan->input_semantic_name[index] == TGSI_SEMANTIC_PRIMID) {
++         return nir_src_for_ssa(nir_replicate(b, nir_load_primitive_id(b), 4));
+       } else {
+-         /* Indirection on input arrays isn't supported by TTN. */
+-         assert(!dim);
+-         nir_deref_instr *deref = nir_build_deref_var(&c->build,
+-                                                      c->inputs[index]);
+-         return nir_src_for_ssa(nir_load_deref(&c->build, deref));
++         return nir_src_for_ssa(ttn_load_io(c, false, index, indirect, dim, dimind));
+       }
+       break;
+ 
+    case TGSI_FILE_OUTPUT:
+       if (c->scan->processor == MESA_SHADER_FRAGMENT) {
+          c->outputs[index]->data.fb_fetch_output = 1;
++         b->shader->info.fs.uses_fbfetch_output = true;
+          nir_deref_instr *deref = nir_build_deref_var(&c->build,
+                                                       c->outputs[index]);
+          return nir_src_for_ssa(nir_load_deref(&c->build, deref));
+       }
+-      UNREACHABLE("unsupported output read");
+-      break;
++      if (c->scan->processor == MESA_SHADER_TESS_CTRL)
++         return nir_src_for_ssa(ttn_load_io(c, true, index, indirect, dim, dimind));
++      return nir_src_for_ssa(nir_load_reg(b, c->output_regs[index].reg));
+ 
+    case TGSI_FILE_CONSTANT: {
+       nir_intrinsic_instr *load;
+@@ -692,8 +1007,8 @@ ttn_src_for_file_and_index(struct ttn_compile *c, unsigned file, unsigned index,
+       if (dim && (dim->Index > 0 || dim->Indirect)) {
+          if (dimind) {
+             load->src[srcn] =
+-               ttn_src_for_file_and_index(c, dimind->File, dimind->Index,
+-                                          NULL, NULL, NULL, false);
++               nir_src_for_ssa(nir_iadd_imm(b, ttn_src_for_indirect(c, dimind),
++                                            dim->Index - 1));
+          } else {
+             /* UBOs start at index 1 in TGSI: */
+             load->src[srcn] =
+@@ -803,11 +1118,11 @@ ttn_get_src(struct ttn_compile *c, struct tgsi_full_src_register *tgsi_fsrc,
+       return nir_imm_float(b, 0.0);
+    } else if (tgsi_src->File == TGSI_FILE_SAMPLER ||
+               tgsi_src->File == TGSI_FILE_IMAGE ||
++              tgsi_src->File == TGSI_FILE_MEMORY ||
+               tgsi_src->File == TGSI_FILE_BUFFER) {
+       /* Only the index of the resource gets used in texturing, and it will
+        * handle looking that up on its own instead of using the nir_alu_src.
+        */
+-      assert(!tgsi_src->Indirect);
+       return NULL;
+    } else {
+       struct tgsi_ind_register *ind = NULL;
+@@ -954,7 +1269,29 @@ ttn_lit(nir_builder *b, nir_def **src)
+ static void
+ ttn_barrier(nir_builder *b)
+ {
+-   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP);
++   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
++               .memory_scope = SCOPE_WORKGROUP,
++               .memory_semantics = NIR_MEMORY_ACQ_REL,
++               .memory_modes = b->shader->info.stage == MESA_SHADER_TESS_CTRL ?
++                               nir_var_shader_out : nir_var_mem_shared);
++}
++
++static void
++ttn_memory_barrier(nir_builder *b, unsigned bits)
++{
++   nir_variable_mode modes = 0;
++   if (bits & (TGSI_MEMBAR_SHADER_BUFFER | TGSI_MEMBAR_ATOMIC_BUFFER))
++      modes |= nir_var_mem_ssbo;
++   if (bits & TGSI_MEMBAR_SHADER_IMAGE)
++      modes |= nir_var_image;
++   if ((bits & TGSI_MEMBAR_SHARED) && b->shader->info.stage == MESA_SHADER_COMPUTE)
++      modes |= nir_var_mem_shared;
++   if (modes)
++      nir_barrier(b, .execution_scope = SCOPE_NONE,
++                  .memory_scope = bits & TGSI_MEMBAR_THREAD_GROUP ?
++                                  SCOPE_WORKGROUP : SCOPE_DEVICE,
++                  .memory_semantics = NIR_MEMORY_ACQ_REL,
++                  .memory_modes = modes);
+ }
+ 
+ static void
+@@ -1163,13 +1500,13 @@ add_ssbo_var(struct ttn_compile *c, int binding)
+ }
+ 
+ static nir_def *
+-ttn_tex(struct ttn_compile *c, nir_def **src)
++ttn_tex_one(struct ttn_compile *c, nir_def **src, unsigned sview)
+ {
+    nir_builder *b = &c->build;
+    struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
+    nir_tex_instr *instr;
+    nir_texop op;
+-   unsigned num_srcs, samp = 1, sview, i;
++   unsigned num_srcs, samp = 1, i;
+ 
+    switch (tgsi_inst->Instruction.Opcode) {
+    case TGSI_OPCODE_TEX:
+@@ -1210,7 +1547,7 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+       } else {
+          op = nir_texop_txf;
+       }
+-      num_srcs = 2;
++      num_srcs = tgsi_inst->Texture.Texture == TGSI_TEXTURE_BUFFER ? 1 : 2;
+       break;
+    case TGSI_OPCODE_TXD:
+       op = nir_texop_txd;
+@@ -1222,8 +1559,6 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+       num_srcs = 1;
+       break;
+    case TGSI_OPCODE_TG4:
+-      /* TODO: Shadow cube samplers unsupported. */
+-      assert(tgsi_inst->Texture.Texture != TGSI_TEXTURE_SHADOWCUBE_ARRAY);
+       op = nir_texop_tg4;
+       num_srcs = 1;
+       samp = 2;
+@@ -1247,7 +1582,10 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+    /* Deref sources */
+    num_srcs += 2;
+ 
+-   num_srcs += tgsi_inst->Texture.NumOffsets;
++   /* Four offsets are part of the instruction. */
++   const bool four_offsets = op == nir_texop_tg4 && tgsi_inst->Texture.NumOffsets == 4;
++   if (!four_offsets)
++      num_srcs += tgsi_inst->Texture.NumOffsets;
+ 
+    instr = nir_tex_instr_create(b->shader, num_srcs);
+    instr->op = op;
+@@ -1264,12 +1602,6 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+ 
+    assert(tgsi_inst->Src[samp].Register.File == TGSI_FILE_SAMPLER);
+ 
+-   /* TODO if we supported any opc's which take an explicit SVIEW
+-    * src, we would use that here instead.  But for the "legacy"
+-    * texture opc's the SVIEW index is same as SAMP index:
+-    */
+-   sview = tgsi_inst->Src[samp].Register.Index;
+-
+    nir_alu_type sampler_type =
+       sview < c->num_samp_types ? c->samp_types[sview] : nir_type_float32;
+ 
+@@ -1314,9 +1646,12 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+       src_number++;
+    }
+ 
++   /* The coordinate, what to compare with, and the level follow each other. */
++   const unsigned second = instr->is_shadow && instr->coord_components == 4;
++
+    if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_TXB2) {
+       instr->src[src_number] = nir_tex_src_for_ssa(nir_tex_src_bias,
+-                                                   ttn_channel(b, src[1], X));
++                                                   nir_channel(b, src[1], second));
+       src_number++;
+    }
+ 
+@@ -1328,11 +1663,12 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+ 
+    if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_TXL2) {
+       instr->src[src_number] = nir_tex_src_for_ssa(nir_tex_src_lod,
+-                                                   ttn_channel(b, src[1], X));
++                                                   nir_channel(b, src[1], second));
+       src_number++;
+    }
+ 
+-   if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_TXF) {
++   if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_TXF &&
++       tgsi_inst->Texture.Texture != TGSI_TEXTURE_BUFFER) {
+       if (op == nir_texop_txf_ms) {
+          instr->src[src_number] = nir_tex_src_for_ssa(nir_tex_src_ms_index,
+                                                       ttn_channel(b, src[0], W));
+@@ -1355,7 +1691,9 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+    }
+ 
+    if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_TG4) {
+-      if (c->cap_tg4_component_in_swizzle)
++      if (tgsi_inst->Texture.Texture == TGSI_TEXTURE_SHADOWCUBE_ARRAY)
++         instr->component = 0;
++      else if (c->cap_tg4_component_in_swizzle)
+          instr->component = tgsi_inst->Src[samp].Register.SwizzleX;
+       else
+          instr->component = nir_scalar_as_uint(nir_scalar_resolved(src[1], 0));
+@@ -1375,6 +1713,18 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+ 
+    for (i = 0; i < tgsi_inst->Texture.NumOffsets; i++) {
+       struct tgsi_texture_offset *tex_offset = &tgsi_inst->TexOffsets[i];
++
++      if (four_offsets) {
++         nir_def *offset =
++            ttn_src_for_file_and_index(c, tex_offset->File, tex_offset->Index,
++                                       NULL, NULL, NULL, false).ssa;
++         nir_scalar x = nir_scalar_resolved(offset, tex_offset->SwizzleX);
++         nir_scalar y = nir_scalar_resolved(offset, tex_offset->SwizzleY);
++         instr->tg4_offsets[i][0] = nir_scalar_is_const(x) ? nir_scalar_as_int(x) : 0;
++         instr->tg4_offsets[i][1] = nir_scalar_is_const(y) ? nir_scalar_as_int(y) : 0;
++         continue;
++      }
++
+       /* since TexOffset ins't using tgsi_full_src_register we get to
+        * do some extra gymnastics:
+        */
+@@ -1414,63 +1764,134 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
+  *     dst.z = texture\_depth(unit, lod)
+  *     dst.w = texture\_levels(unit)
+  *
+- * dst.xyz map to NIR txs opcode, and dst.w maps to query_levels
++ * dst.xyz map to NIR txs opcode, and dst.w maps to query_levels. TXQS asks for the
++ * number of samples.
+  */
+ static nir_def *
+-ttn_txq(struct ttn_compile *c, nir_def **src)
++ttn_query_texture(struct ttn_compile *c, unsigned sview, nir_texop op, nir_def *lod)
+ {
+    nir_builder *b = &c->build;
+    struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
+-   nir_tex_instr *txs, *qlv;
++   nir_tex_instr *instr = nir_tex_instr_create(b->shader, lod ? 2 : 1);
+ 
+-   txs = nir_tex_instr_create(b->shader, 2);
+-   txs->op = nir_texop_txs;
+-   txs->dest_type = nir_type_uint32;
+-   txs->can_speculate = true;
+-   get_texture_info(tgsi_inst->Texture.Texture,
+-                    &txs->sampler_dim, &txs->is_shadow, &txs->is_array);
+-
+-   qlv = nir_tex_instr_create(b->shader, 1);
+-   qlv->op = nir_texop_query_levels;
+-   qlv->dest_type = nir_type_uint32;
+-   qlv->can_speculate = true;
++   instr->op = op;
++   instr->dest_type = nir_type_uint32;
++   instr->can_speculate = true;
+    get_texture_info(tgsi_inst->Texture.Texture,
+-                    &qlv->sampler_dim, &qlv->is_shadow, &qlv->is_array);
+-
+-   assert(tgsi_inst->Src[1].Register.File == TGSI_FILE_SAMPLER);
+-   int sview = tgsi_inst->Src[1].Register.Index;
++                    &instr->sampler_dim, &instr->is_shadow, &instr->is_array);
+ 
+    nir_alu_type sampler_type =
+       sview < c->num_samp_types ? c->samp_types[sview] : nir_type_float32;
+-
+    nir_variable *var =
+-      get_sampler_var(c, sview, txs->sampler_dim,
+-                      txs->is_shadow,
+-                      txs->is_array,
+-                      base_type_for_alu_type(sampler_type),
+-                      nir_texop_txs);
++      get_sampler_var(c, sview, instr->sampler_dim, instr->is_shadow,
++                      instr->is_array, base_type_for_alu_type(sampler_type), op);
+ 
+-   nir_deref_instr *deref = nir_build_deref_var(b, var);
++   instr->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
++                                       &nir_build_deref_var(b, var)->def);
++   if (lod)
++      instr->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
++
++   nir_def_init(&instr->instr, &instr->def, nir_tex_instr_dest_size(instr), 32);
++   nir_builder_instr_insert(b, &instr->instr);
++   return &instr->def;
++}
++
++static nir_def *
++ttn_txq_one(struct ttn_compile *c, nir_def **src, unsigned sview)
++{
++   nir_builder *b = &c->build;
++   struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
++   const unsigned mask = tgsi_inst->Dst[0].Register.WriteMask;
++
++   if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_TXQS)
++      return ttn_query_texture(c, sview, nir_texop_texture_samples, NULL);
+ 
+-   txs->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
+-                                     &deref->def);
++   bool levels = true;
++   switch (tgsi_inst->Texture.Texture) {
++   case TGSI_TEXTURE_BUFFER:
++   case TGSI_TEXTURE_RECT:
++   case TGSI_TEXTURE_SHADOWRECT:
++   case TGSI_TEXTURE_2D_MSAA:
++   case TGSI_TEXTURE_2D_ARRAY_MSAA:
++      levels = false;
++      break;
++   default:
++      break;
++   }
+ 
+-   qlv->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
+-                                     &deref->def);
++   nir_def *result = nir_imm_ivec4(b, 0, 0, 0, 1);
++   if (mask & TGSI_WRITEMASK_XYZ) {
++      nir_def *size =
++         ttn_query_texture(c, sview, nir_texop_txs,
++                           levels ? ttn_channel(b, src[0], X) : NULL);
++      result = nir_vector_insert_imm(b, nir_pad_vector_imm_int(b, size, 0, 4),
++                                     nir_imm_int(b, 1), 3);
++   }
++   if ((mask & TGSI_WRITEMASK_W) && levels)
++      result = nir_vector_insert_imm(b, result,
++         ttn_query_texture(c, sview, nir_texop_query_levels, NULL), 3);
++   return result;
++}
+ 
+-   /* lod: */
+-   txs->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod,
+-                                     ttn_channel(b, src[0], X));
++typedef nir_def *(*ttn_resource_op)(struct ttn_compile *c, nir_def **src,
++                                    unsigned index);
+ 
+-   nir_def_init(&txs->instr, &txs->def, nir_tex_instr_dest_size(txs), 32);
+-   nir_builder_instr_insert(b, &txs->instr);
++/* Runs `op` with the resource that an index, known only when the shader runs, says.
++ * Derivatives are right in here: a shader may only use an index that is the same for
++ * all of a drawing.
++ */
++static nir_def *
++ttn_for_index(struct ttn_compile *c, nir_def **src, ttn_resource_op op,
++              nir_def *index, unsigned first, unsigned last)
++{
++   nir_builder *b = &c->build;
+ 
+-   nir_def_init(&qlv->instr, &qlv->def, 1, 32);
+-   nir_builder_instr_insert(b, &qlv->instr);
++   if (first == last)
++      return op(c, src, first);
++
++   nir_def *result = nir_decl_reg(b, 4, 32, 0);
++   nir_store_reg(b, nir_imm_zero(b, 4, 32), result);
++   for (unsigned i = first; i <= last; i++) {
++      nir_push_if(b, nir_ieq_imm(b, index, i));
++      nir_def *value = op(c, src, i);
++      if (value) {
++         if (value->num_components == 1)
++            value = nir_replicate(b, value, 4);
++         nir_store_reg(b, value, result);
++      }
++      nir_pop_if(b, NULL);
++   }
++   return nir_load_reg(b, result);
++}
+ 
+-   return nir_vector_insert_imm(b,
+-                                nir_pad_vector_imm_int(b, &txs->def, 0, 4),
+-                                &qlv->def, 3);
++static nir_def *
++ttn_tex(struct ttn_compile *c, nir_def **src)
++{
++   struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
++   const bool query = tgsi_inst->Instruction.Opcode == TGSI_OPCODE_TXQ ||
++                      tgsi_inst->Instruction.Opcode == TGSI_OPCODE_TXQS;
++   const ttn_resource_op op = query ? ttn_txq_one : ttn_tex_one;
++
++   unsigned samp = 0;
++   while (samp < tgsi_inst->Instruction.NumSrcRegs &&
++          tgsi_inst->Src[samp].Register.File != TGSI_FILE_SAMPLER)
++      samp++;
++   assert(samp < tgsi_inst->Instruction.NumSrcRegs);
++
++   const unsigned first = tgsi_inst->Src[samp].Register.Index;
++   if (!tgsi_inst->Src[samp].Register.Indirect)
++      return op(c, src, first);
++
++   unsigned last = first;
++   while (last + 1 < PIPE_MAX_SAMPLERS &&
++          (c->scan->samplers_declared & BITFIELD_BIT(last + 1)) &&
++          (c->scan->sampler_targets[last + 1] == TGSI_TEXTURE_UNKNOWN ||
++           c->scan->sampler_targets[last + 1] == tgsi_inst->Texture.Texture))
++      last++;
++   nir_def *index =
++      nir_iadd_imm(&c->build, ttn_src_for_indirect(c, &tgsi_inst->Src[samp].Indirect),
++                   first);
++   return ttn_for_index(c, src, op, index, first, last);
+ }
+ 
+ static enum glsl_base_type
+@@ -1479,7 +1900,7 @@ get_image_base_type(struct tgsi_full_instruction *tgsi_inst)
+    const struct util_format_description *desc =
+       util_format_description(tgsi_inst->Memory.Format);
+ 
+-   if (desc->channel[0].pure_integer) {
++   if (tgsi_inst->Memory.Format != PIPE_FORMAT_NONE && desc->channel[0].pure_integer) {
+       if (desc->channel[0].type == UTIL_FORMAT_TYPE_SIGNED)
+          return GLSL_TYPE_INT;
+       else
+@@ -1505,131 +1926,269 @@ get_mem_qualifier(struct tgsi_full_instruction *tgsi_inst)
+    return access;
+ }
+ 
+-static nir_def *
+-ttn_mem(struct ttn_compile *c, nir_def **src)
++static bool
++ttn_atomic_op(unsigned opcode, nir_atomic_op *op)
+ {
+-   nir_builder *b = &c->build;
+-   struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
+-   nir_intrinsic_instr *instr = NULL;
+-   unsigned resource_index, addr_src_index, file;
+-
+-   switch (tgsi_inst->Instruction.Opcode) {
+-   case TGSI_OPCODE_LOAD:
+-      assert(!tgsi_inst->Src[0].Register.Indirect);
+-      resource_index = tgsi_inst->Src[0].Register.Index;
+-      file = tgsi_inst->Src[0].Register.File;
+-      addr_src_index = 1;
+-      break;
+-   case TGSI_OPCODE_STORE:
+-      assert(!tgsi_inst->Dst[0].Register.Indirect);
+-      resource_index = tgsi_inst->Dst[0].Register.Index;
+-      file = tgsi_inst->Dst[0].Register.File;
+-      addr_src_index = 0;
+-      break;
+-   default:
+-      UNREACHABLE("unexpected memory opcode");
++   switch (opcode) {
++   case TGSI_OPCODE_ATOMUADD: *op = nir_atomic_op_iadd; return true;
++   case TGSI_OPCODE_ATOMFADD: *op = nir_atomic_op_fadd; return true;
++   case TGSI_OPCODE_ATOMXCHG: *op = nir_atomic_op_xchg; return true;
++   case TGSI_OPCODE_ATOMCAS: *op = nir_atomic_op_cmpxchg; return true;
++   case TGSI_OPCODE_ATOMAND: *op = nir_atomic_op_iand; return true;
++   case TGSI_OPCODE_ATOMOR: *op = nir_atomic_op_ior; return true;
++   case TGSI_OPCODE_ATOMXOR: *op = nir_atomic_op_ixor; return true;
++   case TGSI_OPCODE_ATOMUMIN: *op = nir_atomic_op_umin; return true;
++   case TGSI_OPCODE_ATOMUMAX: *op = nir_atomic_op_umax; return true;
++   case TGSI_OPCODE_ATOMIMIN: *op = nir_atomic_op_imin; return true;
++   case TGSI_OPCODE_ATOMIMAX: *op = nir_atomic_op_imax; return true;
++   default: return false;
+    }
++}
+ 
+-   if (file == TGSI_FILE_BUFFER) {
+-      nir_intrinsic_op op;
++/* The parts of LOAD, STORE, ATOM* and RESQ. */
++struct ttn_access {
++   unsigned opcode;
++   nir_atomic_op atomic;
++   nir_def *address;
++   nir_def *value;
++   nir_def *second;
++   unsigned mask;
++   unsigned components;
++};
+ 
+-      switch (tgsi_inst->Instruction.Opcode) {
+-      case TGSI_OPCODE_LOAD:
+-         op = nir_intrinsic_load_ssbo;
+-         break;
+-      case TGSI_OPCODE_STORE:
+-         op = nir_intrinsic_store_ssbo;
+-         break;
+-      default:
+-         UNREACHABLE("unexpected buffer opcode");
++static struct ttn_access
++ttn_get_access(struct ttn_compile *c, nir_def **src)
++{
++   nir_builder *b = &c->build;
++   struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
++   struct ttn_access a = { .opcode = tgsi_inst->Instruction.Opcode };
++
++   a.mask = tgsi_inst->Dst[0].Register.WriteMask;
++   a.components = util_last_bit(a.mask);
++   if (a.opcode == TGSI_OPCODE_STORE) {
++      a.address = src[0];
++      a.value = nir_trim_vector(b, src[1], a.components);
++   } else if (a.opcode != TGSI_OPCODE_RESQ) {
++      a.address = src[1];
++      if (ttn_atomic_op(a.opcode, &a.atomic)) {
++         a.value = ttn_channel(b, src[2], X);
++         if (a.opcode == TGSI_OPCODE_ATOMCAS)
++            a.second = ttn_channel(b, src[3], X);
+       }
++   }
++   return a;
++}
+ 
+-      add_ssbo_var(c, resource_index);
+-
+-      instr = nir_intrinsic_instr_create(b->shader, op);
+-      instr->num_components = util_last_bit(tgsi_inst->Dst[0].Register.WriteMask);
+-      nir_intrinsic_set_access(instr, get_mem_qualifier(tgsi_inst));
+-      nir_intrinsic_set_align(instr, 4, 0);
+-
+-      unsigned i = 0;
+-      if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_STORE)
+-         instr->src[i++] = nir_src_for_ssa(nir_swizzle(b, src[1], SWIZ(X, Y, Z, W),
+-                                                       instr->num_components));
+-      instr->src[i++] = nir_src_for_ssa(nir_imm_int(b, resource_index));
+-      instr->src[i++] = nir_src_for_ssa(ttn_channel(b, src[addr_src_index], X));
+-
+-      if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_STORE)
+-         nir_intrinsic_set_write_mask(instr, tgsi_inst->Dst[0].Register.WriteMask);
++static nir_def *
++ttn_buffer_access(struct ttn_compile *c, nir_def **src, nir_def *index)
++{
++   nir_builder *b = &c->build;
++   const struct ttn_access a = ttn_get_access(c, src);
++   const enum gl_access_qualifier access =
++      get_mem_qualifier(&c->token->FullInstruction);
++
++   if (a.opcode == TGSI_OPCODE_RESQ)
++      return nir_pad_vector_imm_int(b, nir_get_ssbo_size(b, 32, index), 0, 4);
++
++   nir_def *offset = ttn_channel(b, a.address, X);
++   if (a.opcode == TGSI_OPCODE_LOAD)
++      return nir_pad_vector_imm_int(b,
++         nir_load_ssbo(b, a.components, 32, index, offset, .access = access,
++                       .align_mul = 4), 0, 4);
++   if (a.opcode == TGSI_OPCODE_STORE) {
++      nir_store_ssbo(b, a.value, index, offset, .write_mask = a.mask,
++                     .access = access, .align_mul = 4);
++      return NULL;
++   }
++   if (a.second)
++      return nir_ssbo_atomic_swap(b, 32, index, offset, a.value, a.second,
++                                  .atomic_op = a.atomic, .access = access);
++   return nir_ssbo_atomic(b, 32, index, offset, a.value,
++                          .atomic_op = a.atomic, .access = access);
++}
+ 
+-   } else if (file == TGSI_FILE_IMAGE) {
+-      nir_intrinsic_op op;
++static nir_def *
++ttn_shared_access(struct ttn_compile *c, nir_def **src)
++{
++   nir_builder *b = &c->build;
++   const struct ttn_access a = ttn_get_access(c, src);
++   nir_def *offset = ttn_channel(b, a.address, X);
++
++   if (a.opcode == TGSI_OPCODE_LOAD)
++      return nir_pad_vector_imm_int(b,
++         nir_load_shared(b, a.components, 32, offset, .align_mul = 4), 0, 4);
++   if (a.opcode == TGSI_OPCODE_STORE) {
++      nir_store_shared(b, a.value, offset, .write_mask = a.mask, .align_mul = 4);
++      return NULL;
++   }
++   if (a.second)
++      return nir_shared_atomic_swap(b, 32, offset, a.value, a.second,
++                                    .atomic_op = a.atomic);
++   return nir_shared_atomic(b, 32, offset, a.value, .atomic_op = a.atomic);
++}
+ 
+-      switch (tgsi_inst->Instruction.Opcode) {
+-      case TGSI_OPCODE_LOAD:
+-         op = nir_intrinsic_image_deref_load;
+-         break;
+-      case TGSI_OPCODE_STORE:
+-         op = nir_intrinsic_image_deref_store;
+-         break;
+-      default:
+-         UNREACHABLE("unexpected file opcode");
++static nir_def *
++ttn_image_access(struct ttn_compile *c, nir_def **src, unsigned index)
++{
++   nir_builder *b = &c->build;
++   struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
++   const struct ttn_access a = ttn_get_access(c, src);
++   const enum glsl_base_type base_type = get_image_base_type(tgsi_inst);
++   const nir_alu_type type = nir_get_nir_type_for_glsl_base_type(base_type);
++   enum gl_access_qualifier access = get_mem_qualifier(tgsi_inst);
++   enum glsl_sampler_dim dim;
++   bool is_array;
++   get_texture_info(tgsi_inst->Memory.Texture, &dim, NULL, &is_array);
++
++   if (index < ARRAY_SIZE(c->image_decls) && c->image_decls[index].Resource &&
++       !c->image_decls[index].Writable)
++      access |= ACCESS_NON_WRITEABLE;
++
++   nir_variable *image = get_image_var(c, index, dim, is_array, base_type, access,
++                                       tgsi_inst->Memory.Format);
++   image->data.access |= access & (ACCESS_COHERENT | ACCESS_VOLATILE);
++   access = image->data.access;
++   nir_def *deref = &nir_build_deref_var(b, image)->def;
++   const bool samples = dim == GLSL_SAMPLER_DIM_MS;
++
++   if (a.opcode == TGSI_OPCODE_RESQ) {
++      unsigned components = glsl_get_sampler_dim_coordinate_components(dim);
++      if (dim == GLSL_SAMPLER_DIM_CUBE)
++         components = 2;
++      components += is_array;
++
++      nir_def *result = nir_imm_ivec4(b, 0, 0, 0, 1);
++      if (a.mask & TGSI_WRITEMASK_XYZ) {
++         nir_def *size =
++            nir_image_deref_size(b, components, 32, deref, nir_imm_int(b, 0),
++                                 .image_dim = dim, .image_array = is_array,
++                                 .format = tgsi_inst->Memory.Format,
++                                 .access = access);
++         result = nir_vector_insert_imm(b, nir_pad_vector_imm_int(b, size, 0, 4),
++                                        nir_imm_int(b, 1), 3);
+       }
++      if (samples && (a.mask & TGSI_WRITEMASK_W))
++         result = nir_vector_insert_imm(b, result,
++            nir_image_deref_samples(b, 32, deref, .image_dim = dim,
++                                    .image_array = is_array,
++                                    .format = tgsi_inst->Memory.Format,
++                                    .access = access), 3);
++      return result;
++   }
+ 
+-      instr = nir_intrinsic_instr_create(b->shader, op);
+-
+-      /* Set the image variable dereference. */
+-      enum glsl_sampler_dim dim;
+-      bool is_array;
+-      get_texture_info(tgsi_inst->Memory.Texture, &dim, NULL, &is_array);
+-
+-      enum glsl_base_type base_type = get_image_base_type(tgsi_inst);
+-      enum gl_access_qualifier access = get_mem_qualifier(tgsi_inst);
+-
+-      nir_variable *image =
+-         get_image_var(c, resource_index,
+-                       dim, is_array, base_type, access,
+-                       tgsi_inst->Memory.Format);
+-      nir_deref_instr *image_deref = nir_build_deref_var(b, image);
+-      const struct glsl_type *type = image_deref->type;
+-
+-      nir_intrinsic_set_access(instr, image_deref->var->data.access);
+-
+-      instr->src[0] = nir_src_for_ssa(&image_deref->def);
+-      instr->src[1] = nir_src_for_ssa(src[addr_src_index]);
++   nir_def *sample = samples ? ttn_channel(b, a.address, W) : nir_undef(b, 1, 32);
++   if (a.opcode == TGSI_OPCODE_LOAD)
++      return nir_image_deref_load(b, 4, 32, deref, a.address, sample,
++                                  nir_imm_int(b, 0), .image_dim = dim,
++                                  .image_array = is_array,
++                                  .format = tgsi_inst->Memory.Format,
++                                  .access = access, .dest_type = type);
++   if (a.opcode == TGSI_OPCODE_STORE) {
++      nir_image_deref_store(b, deref, a.address, sample, src[1], nir_imm_int(b, 0),
++                            .image_dim = dim, .image_array = is_array,
++                            .format = tgsi_inst->Memory.Format,
++                            .access = access, .src_type = type);
++      return NULL;
++   }
++   if (a.second)
++      return nir_image_deref_atomic_swap(b, 32, deref, a.address, sample, a.value,
++                                         a.second, .atomic_op = a.atomic,
++                                         .image_dim = dim, .image_array = is_array,
++                                         .format = tgsi_inst->Memory.Format,
++                                         .access = access);
++   return nir_image_deref_atomic(b, 32, deref, a.address, sample, a.value,
++                                 .atomic_op = a.atomic, .image_dim = dim,
++                                 .image_array = is_array,
++                                 .format = tgsi_inst->Memory.Format,
++                                 .access = access);
++}
+ 
+-      /* Set the sample argument, which is undefined for single-sample images. */
+-      if (glsl_get_sampler_dim(type) == GLSL_SAMPLER_DIM_MS) {
+-         instr->src[2] = nir_src_for_ssa(ttn_channel(b, src[addr_src_index], W));
+-      } else {
+-         instr->src[2] = nir_src_for_ssa(nir_undef(b, 1, 32));
+-      }
++static nir_def *
++ttn_mem(struct ttn_compile *c, nir_def **src)
++{
++   nir_builder *b = &c->build;
++   struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
++   struct tgsi_ind_register *indirect = NULL;
++   unsigned first, file;
+ 
+-      if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_LOAD) {
+-         instr->src[3] = nir_src_for_ssa(nir_imm_int(b, 0)); /* LOD */
+-      }
++   if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_STORE) {
++      first = tgsi_inst->Dst[0].Register.Index;
++      file = tgsi_inst->Dst[0].Register.File;
++      if (tgsi_inst->Dst[0].Register.Indirect)
++         indirect = &tgsi_inst->Dst[0].Indirect;
++   } else {
++      first = tgsi_inst->Src[0].Register.Index;
++      file = tgsi_inst->Src[0].Register.File;
++      if (tgsi_inst->Src[0].Register.Indirect)
++         indirect = &tgsi_inst->Src[0].Indirect;
++   }
+ 
+-      unsigned num_components = util_last_bit(tgsi_inst->Dst[0].Register.WriteMask);
++   nir_def *index = nir_imm_int(b, first);
++   if (indirect)
++      index = nir_iadd_imm(b, ttn_src_for_indirect(c, indirect), first);
+ 
+-      if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_STORE) {
+-         instr->src[3] = nir_src_for_ssa(nir_swizzle(b, src[1], SWIZ(X, Y, Z, W),
+-                                                     num_components));
+-         instr->src[4] = nir_src_for_ssa(nir_imm_int(b, 0)); /* LOD */
++   switch (file) {
++   case TGSI_FILE_BUFFER:
++      add_ssbo_var(c, first);
++      return ttn_buffer_access(c, src, index);
++   case TGSI_FILE_MEMORY:
++      return ttn_shared_access(c, src);
++   case TGSI_FILE_IMAGE: {
++      unsigned last = first;
++      if (indirect) {
++         while (last + 1 < PIPE_MAX_SHADER_IMAGES &&
++                (c->scan->images_declared & BITFIELD_BIT(last + 1)) &&
++                c->image_decls[last + 1].Resource == c->image_decls[first].Resource &&
++                c->image_decls[last + 1].Format == c->image_decls[first].Format)
++            last++;
+       }
+-
+-      instr->num_components = num_components;
+-   } else {
+-      UNREACHABLE("unexpected file");
++      nir_def *result = ttn_for_index(c, src, ttn_image_access, index, first, last);
++      return tgsi_inst->Instruction.Opcode == TGSI_OPCODE_STORE ? NULL : result;
++   }
++   default:
++      ttn_unsupported("memory in", tgsi_file_name(file));
++      return tgsi_inst->Instruction.Opcode == TGSI_OPCODE_STORE ?
++         NULL : nir_imm_int(b, 0);
+    }
++}
+ 
++/* The input as it is at another place than where it was declared to be. */
++static nir_def *
++ttn_interp(struct ttn_compile *c, nir_def **src)
++{
++   nir_builder *b = &c->build;
++   struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
++   const struct tgsi_src_register *reg = &tgsi_inst->Src[0].Register;
++   nir_variable *var = reg->File == TGSI_FILE_INPUT && !reg->Indirect ?
++      c->inputs[reg->Index] : NULL;
+ 
+-   if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_LOAD) {
+-      nir_def_init(&instr->instr, &instr->def, instr->num_components, 32);
+-      nir_builder_instr_insert(b, &instr->instr);
+-      return nir_pad_vector_imm_int(b, &instr->def, 0, 4);
+-   } else {
+-      nir_builder_instr_insert(b, &instr->instr);
+-      return NULL;
++   /* The middle of the pixel, which src[0] is, is all there is for these. */
++   if (!var || var->data.mode != nir_var_shader_in || var->type != glsl_vec4_type() ||
++       var->data.interpolation == INTERP_MODE_FLAT)
++      return src[0];
++
++   nir_def *deref = &nir_build_deref_var(b, var)->def;
++   nir_def *value;
++   switch (tgsi_inst->Instruction.Opcode) {
++   case TGSI_OPCODE_INTERP_CENTROID:
++      value = nir_interp_deref_at_centroid(b, 4, 32, deref);
++      break;
++   case TGSI_OPCODE_INTERP_SAMPLE:
++      value = nir_interp_deref_at_sample(b, 4, 32, deref, ttn_channel(b, src[1], X));
++      break;
++   default:
++      value = nir_interp_deref_at_offset(b, 4, 32, deref,
++                                         nir_trim_vector(b, src[1], 2));
++      break;
+    }
++   const unsigned swizzle[4] = {reg->SwizzleX, reg->SwizzleY,
++                                reg->SwizzleZ, reg->SwizzleW};
++   value = nir_swizzle(b, value, swizzle, 4);
++   if (reg->Absolute)
++      value = nir_fabs(b, value);
++   if (reg->Negate)
++      value = nir_fneg(b, value);
++   return value;
+ }
+ 
+ static const nir_op op_trans[TGSI_OPCODE_LAST] = {
+@@ -1651,6 +2210,7 @@ static const nir_op op_trans[TGSI_OPCODE_LAST] = {
+    [TGSI_OPCODE_SLT] = nir_op_slt,
+    [TGSI_OPCODE_SGE] = nir_op_sge,
+    [TGSI_OPCODE_MAD] = nir_op_ffma_weak,
++   [TGSI_OPCODE_FMA] = nir_op_ffma,
+    [TGSI_OPCODE_LRP] = 0,
+    [TGSI_OPCODE_SQRT] = nir_op_fsqrt,
+    [TGSI_OPCODE_FRC] = nir_op_ffract,
+@@ -1703,7 +2263,7 @@ static const nir_op op_trans[TGSI_OPCODE_LAST] = {
+    [TGSI_OPCODE_SHL] = nir_op_ishl,
+    [TGSI_OPCODE_AND] = nir_op_iand,
+    [TGSI_OPCODE_OR] = nir_op_ior,
+-   [TGSI_OPCODE_MOD] = nir_op_umod,
++   [TGSI_OPCODE_MOD] = nir_op_irem,
+    [TGSI_OPCODE_XOR] = nir_op_ixor,
+    [TGSI_OPCODE_TXF] = 0,
+    [TGSI_OPCODE_TXQ] = 0,
+@@ -1805,6 +2365,37 @@ static const nir_op op_trans[TGSI_OPCODE_LAST] = {
+    [TGSI_OPCODE_I64ABS] = nir_op_iabs,
+ };
+ 
++static void
++ttn_add_output_stores(struct ttn_compile *c);
++
++/* Outputs that are written at once, at the invocation's own vertex. */
++static void
++ttn_store_output(struct ttn_compile *c, struct tgsi_full_dst_register *dst,
++                 nir_def *value)
++{
++   nir_builder *b = &c->build;
++   const unsigned index = dst->Register.Index;
++   const unsigned mask = dst->Register.WriteMask;
++   const uint8_t *names = c->scan->output_semantic_name;
++   const uint8_t *indices = c->scan->output_semantic_index;
++   nir_def *vertex = dst->Register.Dimension ?
++      ttn_vertex(c, &dst->Dimension, &dst->DimIndirect) : NULL;
++
++   if (!dst->Register.Indirect) {
++      ttn_store_varying(c, c->outputs[index], names[index], indices[index], vertex,
++                        value, mask);
++      return;
++   }
++
++   const struct ttn_range range = ttn_io_range(c, true, index);
++   nir_def *which = nir_iadd_imm(b, ttn_src_for_indirect(c, &dst->Indirect), index);
++   for (unsigned i = range.first; i <= range.last; i++) {
++      nir_push_if(b, nir_ieq_imm(b, which, i));
++      ttn_store_varying(c, c->outputs[i], names[i], indices[i], vertex, value, mask);
++      nir_pop_if(b, NULL);
++   }
++}
++
+ static void
+ ttn_emit_instruction(struct ttn_compile *c)
+ {
+@@ -1817,6 +2408,9 @@ ttn_emit_instruction(struct ttn_compile *c)
+    if (tgsi_op == TGSI_OPCODE_END)
+       return;
+ 
++   /* What must come out the same in every shader that computes it. */
++   b->fp_math_ctrl = tgsi_inst->Instruction.Precise ? nir_fp_exact : nir_fp_fast_math;
++
+    nir_def *src[TGSI_FULL_MAX_SRC_REGISTERS];
+    for (i = 0; i < tgsi_inst->Instruction.NumSrcRegs; i++) {
+       src[i] = ttn_get_src(c, &tgsi_inst->Src[i], i);
+@@ -1949,15 +2543,25 @@ ttn_emit_instruction(struct ttn_compile *c)
+    case TGSI_OPCODE_TXF:
+    case TGSI_OPCODE_TG4:
+    case TGSI_OPCODE_LODQ:
+-      dst = ttn_tex(c, src);
+-      break;
+-
+    case TGSI_OPCODE_TXQ:
+-      dst = ttn_txq(c, src);
++   case TGSI_OPCODE_TXQS:
++      dst = ttn_tex(c, src);
+       break;
+ 
+    case TGSI_OPCODE_LOAD:
+    case TGSI_OPCODE_STORE:
++   case TGSI_OPCODE_RESQ:
++   case TGSI_OPCODE_ATOMUADD:
++   case TGSI_OPCODE_ATOMFADD:
++   case TGSI_OPCODE_ATOMXCHG:
++   case TGSI_OPCODE_ATOMCAS:
++   case TGSI_OPCODE_ATOMAND:
++   case TGSI_OPCODE_ATOMOR:
++   case TGSI_OPCODE_ATOMXOR:
++   case TGSI_OPCODE_ATOMUMIN:
++   case TGSI_OPCODE_ATOMUMAX:
++   case TGSI_OPCODE_ATOMIMIN:
++   case TGSI_OPCODE_ATOMIMAX:
+       dst = ttn_mem(c, src);
+       break;
+ 
+@@ -2000,6 +2604,54 @@ ttn_emit_instruction(struct ttn_compile *c)
+       ttn_barrier(b);
+       break;
+ 
++   case TGSI_OPCODE_MEMBAR: {
++      nir_scalar bits = nir_scalar_resolved(src[0], 0);
++      ttn_memory_barrier(b, nir_scalar_is_const(bits) ? nir_scalar_as_uint(bits) : ~0u);
++      break;
++   }
++
++   case TGSI_OPCODE_EMIT:
++   case TGSI_OPCODE_ENDPRIM: {
++      nir_scalar number = nir_scalar_resolved(src[0], 0);
++      const unsigned stream =
++         nir_scalar_is_const(number) ? nir_scalar_as_uint(number) & 3 : 0;
++      if (tgsi_op == TGSI_OPCODE_EMIT) {
++         ttn_add_output_stores(c);
++         nir_emit_vertex(b, stream);
++      } else {
++         nir_end_primitive(b, stream);
++      }
++      b->shader->info.gs.active_stream_mask |= 1u << stream;
++      break;
++   }
++
++   case TGSI_OPCODE_INTERP_CENTROID:
++   case TGSI_OPCODE_INTERP_SAMPLE:
++   case TGSI_OPCODE_INTERP_OFFSET:
++      dst = ttn_interp(c, src);
++      break;
++
++   case TGSI_OPCODE_DEMOTE:
++      nir_demote(b);
++      b->shader->info.fs.uses_discard = true;
++      break;
++
++   case TGSI_OPCODE_READ_HELPER:
++      dst = nir_ineg(b, nir_b2i32(b, nir_is_helper_invocation(b, 1)));
++      break;
++
++   case TGSI_OPCODE_PK2H:
++      dst = nir_pack_half_2x16(b, nir_trim_vector(b, src[0], 2));
++      break;
++
++   case TGSI_OPCODE_UP2H:
++      dst = nir_unpack_half_2x16(b, ttn_channel(b, src[0], X));
++      break;
++
++   case TGSI_OPCODE_LDEXP:
++      dst = nir_ldexp(b, src[0], src[1]);
++      break;
++
+    case TGSI_OPCODE_DDX:
+       dst = nir_ddx(b, src[0]);
+       break;
+@@ -2030,14 +2682,15 @@ ttn_emit_instruction(struct ttn_compile *c)
+       if (op_trans[tgsi_op] != 0 || tgsi_op == TGSI_OPCODE_MOV) {
+          dst = ttn_alu(b, op_trans[tgsi_op], dst_bitsize, src);
+       } else {
+-         fprintf(stderr, "unknown TGSI opcode: %s\n",
+-                 tgsi_get_opcode_name(tgsi_op));
+-         abort();
++         ttn_unsupported("the instruction", tgsi_get_opcode_name(tgsi_op));
++         if (tgsi_inst->Instruction.NumDstRegs != 0)
++            dst = nir_imm_int(b, 0);
+       }
+       break;
+    }
++   b->fp_math_ctrl = nir_fp_fast_math;
+ 
+-   if (dst == NULL)
++   if (dst == NULL || tgsi_dst->Register.File == TGSI_FILE_NULL)
+       return;
+ 
+    if (tgsi_inst->Instruction.Saturate)
+@@ -2050,6 +2703,12 @@ ttn_emit_instruction(struct ttn_compile *c)
+ 
+    assert(dst->num_components == 4);
+ 
++   if (tgsi_dst->Register.File == TGSI_FILE_OUTPUT &&
++       c->scan->processor == MESA_SHADER_TESS_CTRL) {
++      ttn_store_output(c, tgsi_dst, dst);
++      return;
++   }
++
+    /* Finally, copy the SSA def to the NIR variable/register */
+    nir_variable *var = ttn_get_var(c, tgsi_dst);
+    if (var) {
+@@ -2072,16 +2731,21 @@ ttn_emit_instruction(struct ttn_compile *c)
+          base_offset = c->temp_regs[index].offset;
+       } else if (tgsi_dst->Register.File == TGSI_FILE_OUTPUT) {
+          reg = c->output_regs[index].reg;
+-         base_offset = c->output_regs[index].offset;
+       } else if (tgsi_dst->Register.File == TGSI_FILE_ADDRESS) {
+-         assert(index == 0);
+-         reg = c->addr_reg;
++         reg = c->addr_regs[index];
+       }
+ 
+       if (tgsi_dst->Register.Indirect) {
+-         nir_def *indirect = ttn_src_for_indirect(c, &tgsi_dst->Indirect);
+-         nir_store_reg_indirect(b, dst, reg, indirect, .base = base_offset,
++         /* Outputs only. */
++         const struct ttn_range range = ttn_io_range(c, true, index);
++         nir_def *which =
++            nir_iadd_imm(b, ttn_src_for_indirect(c, &tgsi_dst->Indirect), index);
++         for (i = range.first; i <= range.last; i++) {
++            nir_push_if(b, nir_ieq_imm(b, which, i));
++            nir_build_store_reg(b, dst, c->output_regs[i].reg,
+                                 .write_mask = tgsi_dst->Register.WriteMask);
++            nir_pop_if(b, NULL);
++         }
+       } else {
+          nir_build_store_reg(b, dst, reg, .base = base_offset,
+                              .write_mask = tgsi_dst->Register.WriteMask);
+@@ -2104,12 +2768,11 @@ ttn_add_output_stores(struct ttn_compile *c)
+ 
+    for (int i = 0; i < c->build.shader->num_outputs; i++) {
+       nir_variable *var = c->outputs[i];
+-      if (!var)
++      if (!var || !c->output_regs[i].reg)
+          continue;
+ 
+       nir_def *store_value =
+-         nir_build_load_reg(b, 4, 32, c->output_regs[i].reg,
+-                            .base = c->output_regs[i].offset);
++         nir_load_reg(b, c->output_regs[i].reg);
+ 
+       uint32_t store_mask = BITFIELD_MASK(store_value->num_components);
+       if (c->build.shader->info.stage == MESA_SHADER_FRAGMENT) {
+@@ -2123,46 +2786,13 @@ ttn_add_output_stores(struct ttn_compile *c)
+             store_value = nir_channel(b, store_value, 1);
+          else if (var->data.location == FRAG_RESULT_SAMPLE_MASK)
+             store_value = nir_channel(b, store_value, 0);
++         store_mask = BITFIELD_MASK(store_value->num_components);
+       } else {
+-         /* FOGC, LAYER, and PSIZ are scalar values */
+-         if (var->data.location == VARYING_SLOT_FOGC ||
+-             var->data.location == VARYING_SLOT_LAYER ||
+-             var->data.location == VARYING_SLOT_PSIZ) {
+-            store_value = nir_channel(b, store_value, 0);
+-         }
+-         if (var->data.location == VARYING_SLOT_CLIP_DIST0)
+-            store_mask = BITFIELD_MASK(MIN2(c->build.shader->info.clip_distance_array_size, 4));
+-         else if (var->data.location == VARYING_SLOT_CLIP_DIST1) {
+-            if (c->build.shader->info.clip_distance_array_size > 4)
+-               store_mask = BITFIELD_MASK(c->build.shader->info.clip_distance_array_size - 4);
+-            else
+-               store_mask = 0;
+-         }
+-      }
+-
+-      if (b->shader->options->compact_arrays &&
+-          (var->data.location == VARYING_SLOT_CLIP_DIST0 ||
+-           var->data.location == VARYING_SLOT_CLIP_DIST1)) {
+-         if (!store_mask)
+-            continue;
+-
+-         nir_deref_instr *deref = nir_build_deref_var(b, c->clipdist);
+-         nir_def *zero = nir_imm_zero(b, 1, 32);
+-         unsigned offset = var->data.location == VARYING_SLOT_CLIP_DIST1 ? 4 : 0;
+-         unsigned size = var->data.location == VARYING_SLOT_CLIP_DIST1 ?
+-                          b->shader->info.clip_distance_array_size :
+-                          MIN2(4, b->shader->info.clip_distance_array_size);
+-         for (unsigned i = offset; i < size; i++) {
+-            /* deref the array member and store each component */
+-            nir_deref_instr *component_deref = nir_build_deref_array_imm(b, deref, i);
+-            nir_def *val = zero;
+-            if (store_mask & BITFIELD_BIT(i - offset))
+-               val = nir_channel(b, store_value, i - offset);
+-            nir_store_deref(b, component_deref, val, 0x1);
+-         }
+-      } else {
+-         nir_store_deref(b, nir_build_deref_var(b, var), store_value, store_mask);
++         ttn_store_varying(c, var, c->scan->output_semantic_name[i],
++                           c->scan->output_semantic_index[i], NULL, store_value, 0xf);
++         continue;
+       }
++      nir_store_deref(b, nir_build_deref_var(b, var), store_value, store_mask);
+    }
+ }
+ 
+@@ -2188,7 +2818,8 @@ ttn_parse_tgsi(struct ttn_compile *c, const void *tgsi_tokens)
+          break;
+ 
+       case TGSI_TOKEN_TYPE_INSTRUCTION:
+-         if (parser.FullToken.FullInstruction.Instruction.Opcode == TGSI_OPCODE_RET) {
++         if (parser.FullToken.FullInstruction.Instruction.Opcode == TGSI_OPCODE_RET &&
++             c->scan->processor != MESA_SHADER_GEOMETRY) {
+             /* We have to be conservative and add output stores before each return.
+              * Hopefully stores will be optimized out later if not actually required */
+             ttn_add_output_stores(c);
+@@ -2329,15 +2960,73 @@ ttn_compile_init(const void *tgsi_tokens,
+       case TGSI_PROPERTY_NUM_CLIPDIST_ENABLED:
+          s->info.clip_distance_array_size = value;
+          break;
++      case TGSI_PROPERTY_NUM_CULLDIST_ENABLED:
++         s->info.cull_distance_array_size = value;
++         break;
+       case TGSI_PROPERTY_LEGACY_MATH_RULES:
+          s->info.use_legacy_math_rules = value;
+          break;
+-      default:
+-         if (value) {
+-            fprintf(stderr, "tgsi_to_nir: unhandled TGSI property %u = %u\n",
+-                    i, value);
+-            UNREACHABLE("unhandled TGSI property");
++      case TGSI_PROPERTY_FS_EARLY_DEPTH_STENCIL:
++         if (s->info.stage == MESA_SHADER_FRAGMENT)
++            s->info.fs.early_fragment_tests = value;
++         break;
++      case TGSI_PROPERTY_FS_POST_DEPTH_COVERAGE:
++         if (s->info.stage == MESA_SHADER_FRAGMENT)
++            s->info.fs.post_depth_coverage = value;
++         break;
++      case TGSI_PROPERTY_GS_INPUT_PRIM:
++         if (s->info.stage == MESA_SHADER_GEOMETRY) {
++            s->info.gs.input_primitive = value;
++            s->info.gs.vertices_in = mesa_vertices_per_prim(value);
+          }
++         break;
++      case TGSI_PROPERTY_GS_OUTPUT_PRIM:
++         if (s->info.stage == MESA_SHADER_GEOMETRY)
++            s->info.gs.output_primitive = value;
++         break;
++      case TGSI_PROPERTY_GS_MAX_OUTPUT_VERTICES:
++         if (s->info.stage == MESA_SHADER_GEOMETRY)
++            s->info.gs.vertices_out = value;
++         break;
++      case TGSI_PROPERTY_GS_INVOCATIONS:
++         if (s->info.stage == MESA_SHADER_GEOMETRY)
++            s->info.gs.invocations = MAX2(value, 1);
++         break;
++      case TGSI_PROPERTY_TCS_VERTICES_OUT:
++         if (s->info.stage == MESA_SHADER_TESS_CTRL)
++            s->info.tess.tcs_vertices_out = value;
++         break;
++      case TGSI_PROPERTY_TES_PRIM_MODE:
++         if (s->info.stage == MESA_SHADER_TESS_EVAL)
++            s->info.tess._primitive_mode =
++               value == MESA_PRIM_LINES ? TESS_PRIMITIVE_ISOLINES :
++               value == MESA_PRIM_QUADS ? TESS_PRIMITIVE_QUADS :
++                                          TESS_PRIMITIVE_TRIANGLES;
++         break;
++      case TGSI_PROPERTY_TES_SPACING:
++         if (s->info.stage == MESA_SHADER_TESS_EVAL)
++            s->info.tess.spacing =
++               value == PIPE_TESS_SPACING_FRACTIONAL_ODD ? TESS_SPACING_FRACTIONAL_ODD :
++               value == PIPE_TESS_SPACING_FRACTIONAL_EVEN ? TESS_SPACING_FRACTIONAL_EVEN :
++                                                            TESS_SPACING_EQUAL;
++         break;
++      case TGSI_PROPERTY_TES_VERTEX_ORDER_CW:
++         if (s->info.stage == MESA_SHADER_TESS_EVAL)
++            s->info.tess.ccw = !value;
++         break;
++      case TGSI_PROPERTY_TES_POINT_MODE:
++         if (s->info.stage == MESA_SHADER_TESS_EVAL)
++            s->info.tess.point_mode = value;
++         break;
++      /* All are separate here. */
++      case TGSI_PROPERTY_SEPARABLE_PROGRAM:
++      /* The guest blends in its shader, or without this. */
++      case TGSI_PROPERTY_FS_BLEND_EQUATION_ADVANCED:
++         break;
++      default:
++         if (value)
++            ttn_unsupported("the property", tgsi_property_names[i]);
++         break;
+       }
+    }
+ 
+@@ -2356,6 +3045,8 @@ ttn_compile_init(const void *tgsi_tokens,
+                                   scan.file_max[TGSI_FILE_OUTPUT] + 1);
+    c->temp_regs = rzalloc_array(c, struct ttn_reg_info,
+                                 scan.file_max[TGSI_FILE_TEMPORARY] + 1);
++   c->input_ranges = rzalloc_array(c, struct ttn_range, s->num_inputs);
++   c->output_ranges = rzalloc_array(c, struct ttn_range, s->num_outputs);
+    c->imm_defs = rzalloc_array(c, nir_def *,
+                                scan.file_max[TGSI_FILE_IMMEDIATE] + 1);
+ 
+@@ -2363,7 +3054,9 @@ ttn_compile_init(const void *tgsi_tokens,
+    c->samp_types = rzalloc_array(c, nir_alu_type, c->num_samp_types);
+ 
+    ttn_parse_tgsi(c, tgsi_tokens);
+-   ttn_add_output_stores(c);
++   /* Those of a geometry shader belong to the vertices it emits. */
++   if (s->info.stage != MESA_SHADER_GEOMETRY)
++      ttn_add_output_stores(c);
+ 
+    nir_validate_shader(c->build.shader, "TTN: after parsing TGSI and creating the NIR shader");
+ 
+@@ -2454,62 +3147,6 @@ ttn_optimize_nir(nir_shader *nir)
+    } while (progress);
+ }
+ 
+-static bool
+-lower_clipdistance_to_array(nir_shader *nir)
+-{
+-   bool progress = false;
+-   nir_variable *dist0 = nir_find_variable_with_location(nir, nir_var_shader_out, VARYING_SLOT_CLIP_DIST0);
+-   nir_variable *dist1 = nir_find_variable_with_location(nir, nir_var_shader_out, VARYING_SLOT_CLIP_DIST1);
+-   /* resize VARYING_SLOT_CLIP_DIST0 to the full array size */
+-   dist0->type = glsl_array_type(glsl_float_type(), nir->info.clip_distance_array_size, sizeof(float));
+-   struct set *deletes = _mesa_set_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
+-   nir_foreach_function_impl(impl, nir) {
+-      bool func_progress = false;
+-      nir_builder b = nir_builder_at(nir_before_impl(impl));
+-      /* create a new deref for the arrayed clipdistance variable at the start of the function */
+-      nir_deref_instr *clipdist_deref = nir_build_deref_var(&b, dist0);
+-      nir_def *zero = nir_imm_zero(&b, 1, 32);
+-      nir_foreach_block(block, impl) {
+-         nir_foreach_instr_safe(instr, block) {
+-            /* filter through until a clipdistance store is reached */
+-            if (instr->type != nir_instr_type_intrinsic)
+-               continue;
+-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+-            if (intr->intrinsic != nir_intrinsic_store_deref)
+-               continue;
+-            nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+-            nir_variable *var = nir_deref_instr_get_variable(deref);
+-            if (var != dist0 && (!dist1 || var != dist1))
+-               continue;
+-            b.cursor = nir_before_instr(instr);
+-            uint32_t wrmask = nir_intrinsic_write_mask(intr);
+-            unsigned offset = var == dist1 ? 4 : 0;
+-            /* iterate over the store's writemask for components */
+-            for (unsigned i = 0; i < nir->info.clip_distance_array_size; i++) {
+-               /* deref the array member and store each component */
+-               nir_deref_instr *component_deref = nir_build_deref_array_imm(&b, clipdist_deref, i);
+-               nir_def *val = zero;
+-               if (wrmask & BITFIELD_BIT(i - offset))
+-                  val = nir_channel(&b, intr->src[1].ssa, i - offset);
+-               nir_store_deref(&b, component_deref, val, 0x1);
+-            }
+-            func_progress = true;
+-            /* immediately remove the old store, save the original deref */
+-            nir_instr_remove(instr);
+-            _mesa_set_add(deletes, deref);
+-         }
+-      }
+-      nir_progress(func_progress, impl, nir_metadata_none);
+-      /* derefs must be queued for deletion to avoid deleting the same deref repeatedly */
+-      set_foreach_remove(deletes, he)
+-         nir_instr_remove((void*)he->key);
+-   }
+-   /* VARYING_SLOT_CLIP_DIST1 is no longer used and can be removed */
+-   if (dist1)
+-      exec_node_remove(&dist1->node);
+-   return progress;
+-}
+-
+ /**
+  * Finalizes the NIR in a similar way as st_glsl_to_nir does.
+  *
+@@ -2539,13 +3176,6 @@ ttn_finalize_nir(struct ttn_compile *c, struct pipe_screen *screen)
+       NIR_PASS(_, nir, nir_lower_tex, &opts);
+    }
+ 
+-   /* driver needs clipdistance as array<float> */
+-   if ((nir->info.outputs_written &
+-        (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1)) &&
+-        nir->options->compact_arrays) {
+-      NIR_PASS(_, nir, lower_clipdistance_to_array);
+-   }
+-
+    if (nir->options->lower_uniforms_to_ubo)
+       NIR_PASS(_, nir, nir_lower_uniforms_to_ubo, false, !c->cap_integers);
+ 
+@@ -2555,6 +3185,17 @@ ttn_finalize_nir(struct ttn_compile *c, struct pipe_screen *screen)
+    if (!c->cap_samplers_as_deref)
+       NIR_PASS(_, nir, nir_lower_samplers);
+ 
++   /* Drivers that take instructions for inputs and outputs expect them in these
++    * stages, where they have more forms than variables of one register.
++    */
++   if ((nir->options->io_options & nir_io_has_intrinsics) &&
++       (nir->info.stage == MESA_SHADER_TESS_CTRL ||
++        nir->info.stage == MESA_SHADER_TESS_EVAL ||
++        nir->info.stage == MESA_SHADER_GEOMETRY)) {
++      NIR_PASS(_, nir, nir_opt_constant_folding);
++      nir_lower_io_passes(nir, false);
++   }
++
+    if (screen->finalize_nir) {
+       screen->finalize_nir(screen, nir, true);
+    } else {
+@@ -2568,6 +3209,50 @@ ttn_finalize_nir(struct ttn_compile *c, struct pipe_screen *screen)
+    nir_validate_shader(nir, "TTN: after all optimizations");
+ }
+ 
++void
++tgsi_to_nir_stream_output(struct nir_shader *nir, const void *tokens,
++                          const struct pipe_stream_output_info *info)
++{
++   struct tgsi_shader_info scan;
++
++   if (!info->num_outputs || !(nir->options->io_options & nir_io_has_intrinsics))
++      return;
++   tgsi_scan_shader(tokens, &scan);
++
++   nir_xfb_info *xfb = rzalloc_size(nir, nir_xfb_info_size(info->num_outputs));
++   for (unsigned i = 0; i < info->num_outputs; i++) {
++      const unsigned index = info->output[i].register_index;
++      const unsigned buffer = info->output[i].output_buffer;
++      if (index >= scan.num_outputs || buffer >= NIR_MAX_XFB_BUFFERS)
++         continue;
++      nir_xfb_output_info *out = &xfb->outputs[xfb->output_count++];
++      out->buffer = buffer;
++      out->offset = info->output[i].dst_offset * 4;
++      out->location =
++         tgsi_varying_semantic_to_slot(scan.output_semantic_name[index],
++                                       scan.output_semantic_index[index]);
++      out->component_offset = info->output[i].start_component;
++      out->component_mask = BITFIELD_RANGE(info->output[i].start_component,
++                                           info->output[i].num_components);
++      xfb->buffers_written |= BITFIELD_BIT(buffer);
++      xfb->streams_written |= BITFIELD_BIT(info->output[i].stream);
++      xfb->buffer_to_stream[buffer] = info->output[i].stream;
++      xfb->buffers[buffer].varying_count++;
++   }
++   for (unsigned i = 0; i < NIR_MAX_XFB_BUFFERS; i++) {
++      xfb->buffers[i].stride = info->stride[i] * 4;
++      nir->info.xfb_stride[i] = info->stride[i];
++   }
++
++   nir->xfb_info = xfb;
++   nir->info.has_transform_feedback_varyings = true;
++   if (nir->info.io_lowered)
++      NIR_PASS(_, nir, nir_io_add_intrinsic_xfb_info);
++   else
++      nir_lower_io_passes(nir, false);
++   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++}
++
+ static void save_nir_to_disk_cache(struct disk_cache *cache,
+                                    uint8_t key[CACHE_KEY_SIZE],
+                                    const nir_shader *s)
+diff --git a/src/gallium/auxiliary/nir/tgsi_to_nir.h b/src/gallium/auxiliary/nir/tgsi_to_nir.h
+index f1ba44d..b2272ef 100644
+--- a/src/gallium/auxiliary/nir/tgsi_to_nir.h
++++ b/src/gallium/auxiliary/nir/tgsi_to_nir.h
+@@ -26,6 +26,7 @@
+ 
+ #include "compiler/nir/nir_defines.h"
+ #include "pipe/p_screen.h"
++#include "pipe/p_state.h"
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -36,6 +37,11 @@ tgsi_to_nir(const void *tgsi_tokens,
+             struct pipe_screen *screen,
+             bool allow_disk_cache);
+ 
++/* What the last stage before the rasterizer writes to buffers. */
++void
++tgsi_to_nir_stream_output(struct nir_shader *nir, const void *tgsi_tokens,
++                          const struct pipe_stream_output_info *info);
++
+ struct nir_shader *
+ tgsi_to_nir_noscreen(const void *tgsi_tokens,
+                      const nir_shader_compiler_options *options);
+diff --git a/src/gallium/drivers/zink/zink_program.c b/src/gallium/drivers/zink/zink_program.c
+index 1038af8..962c8b2 100644
+--- a/src/gallium/drivers/zink/zink_program.c
++++ b/src/gallium/drivers/zink/zink_program.c
+@@ -23,6 +23,8 @@
+ 
+ #include "zink_program.h"
+ 
++#include "nir/tgsi_to_nir.h"
++
+ #include "zink_compiler.h"
+ #include "zink_context.h"
+ #include "zink_descriptors.h"
+@@ -2312,9 +2314,11 @@ zink_create_cs_state(struct pipe_context *pctx,
+                      const struct pipe_compute_state *shader)
+ {
+    struct nir_shader *nir;
+-   if (shader->ir_type != PIPE_SHADER_IR_NIR)
++   if (shader->ir_type != PIPE_SHADER_IR_NIR) {
+       nir = zink_tgsi_to_nir(pctx->screen, shader->prog);
+-   else
++      /* The tokens do not say this. */
++      nir->info.shared_size = shader->static_shared_mem;
++   } else
+       nir = (struct nir_shader *)shader->prog;
+ 
+    return create_compute_program(zink_context(pctx), nir);
+@@ -2627,9 +2631,10 @@ zink_create_gfx_shader_state(struct pipe_context *pctx, const struct pipe_shader
+ {
+    struct zink_screen *screen = zink_screen(pctx->screen);
+    nir_shader *nir;
+-   if (shader->type != PIPE_SHADER_IR_NIR)
++   if (shader->type != PIPE_SHADER_IR_NIR) {
+       nir = zink_tgsi_to_nir(pctx->screen, shader->tokens);
+-   else
++      tgsi_to_nir_stream_output(nir, shader->tokens, &shader->stream_output);
++   } else
+       nir = (struct nir_shader *)shader->ir.nir;
+ 
+    if (nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_fbfetch_output)
