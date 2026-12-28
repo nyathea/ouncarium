@@ -1,0 +1,738 @@
+Four tables of addresses for each guest CPU, one for each of the programs that ran last,
+which the interpreter, the code made ahead of time and the JIT share. Before, the
+interpreter and the JIT had one each, and it was emptied at each change of program.
+And counts of what the engine does, for the log.
+
+diff --git a/darwin/cpu/arm64/gadgets/executor.cpp b/darwin/cpu/arm64/gadgets/executor.cpp
+index 8d1951b..31d4880 100644
+--- a/darwin/cpu/arm64/gadgets/executor.cpp
++++ b/darwin/cpu/arm64/gadgets/executor.cpp
+@@ -3107,7 +3107,9 @@ GadgetExecutor::GadgetExecutor(arm64::gadgets::BuildOptions build_options)
+ 	: build_options_{build_options},
+ 	  sampling_{diagnostics::guest_sampling_register(*this)}
+ {
+-	tlb_.unaligned_atomics =
++	tables_[0].table = std::make_unique<::uml::memory::Tlb>();
++	tlb_ = tables_[0].table.get();
++	tlb_->unaligned_atomics =
+ 		build_options_.host_capabilities.has(ArmFeature::lse2);
+ #if UML_AOT
+ 	aot_selected_ = arm64::aot::enabled();
+@@ -3149,7 +3151,7 @@ GadgetExecutor::~GadgetExecutor()
+ 		arm64::restore_native_fp_environment(*current_cpu_);
+ 	}
+ 	darwin_uml_static_vm_execution_context_destroy(execution_context_);
+-	tlb_.execution_context = nullptr;
++	tlb_->execution_context = nullptr;
+ 	/* The caches let go of their address spaces before the executor stops
+ 	 * being one a reclaimer waits for. */
+ 	programs_.reset();
+@@ -3311,15 +3313,65 @@ void GadgetExecutor::select_cpu(CpuState &cpu) noexcept
+ 		diagnostics::guest_sampling_thread(*sampling_, &cpu.tls);
+ }
+ 
++/* ouncarium: Android changes the program on a CPU hundreds of times a second, and
++ * one table would be empty after each change. The programs that ran last keep
++ * theirs; what changed in one's memory in the meantime is made up for in
++ * Tlb::prepare(), as after any other pause. A number is never given to a second
++ * address space. */
++::uml::memory::Tlb &GadgetExecutor::table_for(unsigned long generation)
++{
++	select_table(generation);
++	return *tlb_;
++}
++
++void GadgetExecutor::select_table(unsigned long generation)
++{
++	/* The table itself follows in Tlb::prepare(), when it is used. */
++	if (table_generation_ == generation)
++		return;
++	table_generation_ = generation;
++	++table_clock_;
++	KeptTable *chosen = nullptr;
++	for (auto &kept : tables_)
++		if (kept.table != nullptr && kept.generation == generation)
++			chosen = &kept;
++	const bool found = chosen != nullptr;
++	if (!found) {
++		chosen = tables_.data();
++		for (auto &kept : tables_) {
++			if (kept.table == nullptr) {
++				kept.table.reset(new (std::nothrow)::uml::memory::Tlb);
++				if (kept.table == nullptr)
++					break;
++				kept.table->unaligned_atomics = tlb_->unaligned_atomics;
++				chosen = &kept;
++				break;
++			}
++			if (kept.used < chosen->used)
++				chosen = &kept;
++		}
++	}
++	chosen->used = table_clock_;
++	chosen->generation = generation;
++	tlb_ = chosen->table.get();
++	ouncarium::count(found ? ouncarium::Count::tables_kept :
++		ouncarium::Count::tables_new);
++}
++
+ void *GadgetExecutor::execution_context(unsigned long generation)
+ {
+-	if (execution_context_ != nullptr && execution_generation_ == generation)
++	/* The JIT may have had the table of another program since. */
++	select_table(generation);
++	if (execution_context_ != nullptr && execution_generation_ == generation) {
++		tlb_->execution_context = execution_context_;
+ 		return execution_context_;
++	}
++	tlb_->execution_context = nullptr;
+ 	darwin_uml_static_vm_execution_context_destroy(execution_context_);
+ 	execution_context_ =
+ 		darwin_uml_static_vm_execution_context_create(generation);
+ 	execution_generation_ = execution_context_ != nullptr ? generation : 0;
+-	tlb_.execution_context = execution_context_;
++	tlb_->execution_context = execution_context_;
+ 	const auto *sequence = execution_context_ != nullptr ?
+ 		darwin_uml_static_vm_execution_context_code_sequence(
+ 			execution_context_) : nullptr;
+@@ -3489,7 +3541,7 @@ GadgetExecutor::run_block_body(
+ {
+ 	executed = 0;
+ 	floating_point_syndrome_ = 0;
+-	tlb_.fault_alignment = 0;
++	tlb_->fault_alignment = 0;
+ 	select_cpu(cpu);
+ 	auto *context = execution_context(generation);
+ 	if (context == nullptr)
+@@ -3504,17 +3556,17 @@ GadgetExecutor::run_block_body(
+ 	 * ISB leaves when the address space's code has changed since. */
+ 	cpu.code_sequence = code_sequence_;
+ 	cpu.code_sequence_seen = sequences.code_changes;
+-	if (mapping_generation_ != generation ||
++	if (mapping_generation_ != generation || tlb_->generation != generation ||
+ 	    mapping_changes_ != sequences.mapping_changes) {
+ 		memory.prepare(generation, sequences.mapping_changes);
+-		tlb_.prepare(generation, sequences.mapping_changes);
++		tlb_->prepare(generation, sequences.mapping_changes);
+ 		mapping_generation_ = generation;
+ 		mapping_changes_ = sequences.mapping_changes;
+ 	} else if (!memory_prepared_) {
+ 		memory.prepare(generation, sequences.mapping_changes);
+ 	}
+ 	memory_prepared_ = true;
+-	tlb_.tagged_addresses = cpu.tbi_enabled;
++	tlb_->tagged_addresses = cpu.tbi_enabled;
+ 	if (cpu.svcr != 0U) [[unlikely]]
+ 		return run_sme_block(cpu, memory, generation,
+ 			sequences.code_changes, executed);
+@@ -3550,7 +3602,7 @@ GadgetExecutor::run_block_body(
+ 		const auto count = fetch_instruction_window(
+ 			memory, cpu.pc, instructions);
+ 		if (count == 0) {
+-			return fetch_fault(tlb_, memory);
++			return fetch_fault(*tlb_, memory);
+ 		}
+ 		const auto window = std::span{instructions}.first(count);
+ 		++cache_diagnostics_.translations;
+@@ -3566,7 +3618,7 @@ GadgetExecutor::run_block_body(
+ 	cpu.gadget_target_tier = programs_->target_tier();
+ 	const auto event =
+ 		arm64::gadgets::execute_preserving_native_fp_environment(
+-			built.program, cpu, tlb_, executed);
++			built.program, cpu, *tlb_, executed);
+ #if UML_AOT && UML_AOT_DIAGNOSTICS
+ 	if constexpr (Aot) {
+ 		const auto result = finish_block(*programs_, built, event, cpu, executed);
+@@ -3640,7 +3692,7 @@ constexpr std::uint64_t aot_entry_budget = 16384;
+ 	std::uint32_t instruction = 0;
+ 	if (!memory.fetch(cpu.pc,
+ 		    std::as_writable_bytes(std::span{&instruction, 1})))
+-		return fetch_fault(tlb_, memory);
++		return fetch_fault(*tlb_, memory);
+ 	/* A transaction (guest trap enables) and the illegal encodings are
+ 	 * the cold path's. */
+ 	if (arm64::detail::needs_floating_exception_transaction(
+@@ -3665,7 +3717,7 @@ constexpr std::uint64_t aot_entry_budget = 16384;
+ 	cpu.gadget_indirect_miss = nullptr;
+ 	cpu.gadget_target_tier = nullptr;
+ 	arm64::gadgets::restore_native_fp_environment(cpu);
+-	const auto event = arm64::gadgets::execute(program, cpu, tlb_, executed);
++	const auto event = arm64::gadgets::execute(program, cpu, *tlb_, executed);
+ 	correct_terminal_instruction_count(program, event, cpu.pc, executed);
+ 	cpu.gadget_indirect_miss = nullptr;
+ 	/* A one-instruction fallthrough ends in Builder's synthetic interrupt
+@@ -3701,7 +3753,7 @@ std::optional<::uml::cpu::EngineEvent> GadgetExecutor::run_aot(
+ 			std::uint64_t budget, const arm64::aot::CrossTable &cross) const
+ 		{
+ 			const ouncarium::Now now{ouncarium::Doing::ahead};
+-			return arm64::aot::enter(cpu, executor.tlb_, hit, budget, cross);
++			return arm64::aot::enter(cpu, *executor.tlb_, hit, budget, cross);
+ 		}
+ 		/* The engine runs the one instruction the rewritten code left
+ 		 * to it, and the series goes on after an ordinary one. */
+@@ -3770,7 +3822,7 @@ std::optional<::uml::cpu::EngineEvent> GadgetExecutor::run_aot(
+ 		const auto count = fetch_instruction_window(
+ 			memory, cpu.pc, instructions);
+ 		if (count == 0) {
+-			return fetch_fault(tlb_, memory);
++			return fetch_fault(*tlb_, memory);
+ 		}
+ 		const auto window = std::span{instructions}.first(count);
+ 		++cache_diagnostics_.translations;
+@@ -3803,7 +3855,7 @@ std::optional<::uml::cpu::EngineEvent> GadgetExecutor::run_aot(
+ 	if (!streaming) {
+ 		const auto event =
+ 			arm64::gadgets::execute_preserving_native_fp_environment(
+-				built.program, cpu, tlb_, executed);
++				built.program, cpu, *tlb_, executed);
+ 		return finish_block(programs, built, event, cpu, executed);
+ 	}
+ 	/* Streaming programs carry no FP link entry; the FP state they can
+@@ -3816,7 +3868,7 @@ std::optional<::uml::cpu::EngineEvent> GadgetExecutor::run_aot(
+ 	cpu.access_fp_state();
+ 	const auto event =
+ 		arm64::gadgets::execute_streaming_preserving_native_fp_environment(
+-			built.program, cpu, tlb_, executed,
++			built.program, cpu, *tlb_, executed,
+ 			arm64::sme_profile(build_options_.host_capabilities) ==
+ 				arm64::SmeProfile::sme2);
+ 	return finish_block(programs, built, event, cpu, executed);
+@@ -3855,7 +3907,7 @@ private:
+ {
+ 	executed = 0;
+ 	floating_point_syndrome_ = 0;
+-	tlb_.fault_alignment = 0;
++	tlb_->fault_alignment = 0;
+ 	select_cpu(cpu);
+ 	auto *context = execution_context(generation);
+ 	if (context == nullptr)
+@@ -3869,10 +3921,10 @@ private:
+ 	 * ISB leaves when the address space's code has changed since. */
+ 	cpu.code_sequence = code_sequence_;
+ 	cpu.code_sequence_seen = sequences.code_changes;
+-	if (mapping_generation_ != generation ||
++	if (mapping_generation_ != generation || tlb_->generation != generation ||
+ 	    mapping_changes_ != sequences.mapping_changes) {
+ 		memory.prepare(generation, sequences.mapping_changes);
+-		tlb_.prepare(generation, sequences.mapping_changes);
++		tlb_->prepare(generation, sequences.mapping_changes);
+ 		mapping_generation_ = generation;
+ 		mapping_changes_ = sequences.mapping_changes;
+ 	}
+@@ -3880,7 +3932,7 @@ private:
+ 	 * trap-enabled floating point. */
+ 	if (cpu.svcr != 0U)
+ 		return ::uml::cpu::EngineEvent::fatal;
+-	const A32TlbScope tlb_scope{tlb_};
++	const A32TlbScope tlb_scope{*tlb_};
+ 	/* A single step, and an entry in the middle of an IT block, run one
+ 	 * instruction uncached until ITSTATE is zero again. */
+ 	if (single_step_ || cpu.a32_itstate != 0U)
+@@ -3913,7 +3965,7 @@ private:
+ 		const auto address = arm64::aarch32::key_pc(key);
+ 		const auto count = fetch_units(memory, address, unit, bytes);
+ 		if (count == 0) {
+-			return fetch_fault(tlb_, memory);
++			return fetch_fault(*tlb_, memory);
+ 		}
+ 		++cache_diagnostics_.translations;
+ 		const auto output = arm64::gadgets::a32::build(
+@@ -3932,7 +3984,7 @@ private:
+ 			/* A T32 instruction whose second halfword lies on a page
+ 			 * that cannot be fetched: the fetch fault is at that
+ 			 * halfword. */
+-			return fetch_fault_after(tlb_, memory, address + count * unit);
++			return fetch_fault_after(*tlb_, memory, address + count * unit);
+ 		}
+ 		const auto sweeps = cache_diagnostics_.link_sweeps;
+ 		selected.emplace(programs_->store_validated(key, output.result,
+@@ -3949,7 +4001,7 @@ private:
+ 	cpu.gadget_target_tier = programs_->target_tier();
+ 	const auto event =
+ 		arm64::gadgets::execute_preserving_native_fp_environment(
+-			built.program, cpu, tlb_, executed);
++			built.program, cpu, *tlb_, executed);
+ 	return finish_a32_block(*programs_, event, cpu, memory, executed);
+ }
+ 
+@@ -3968,7 +4020,7 @@ private:
+ 	const auto address = arm64::aarch32::key_pc(key);
+ 	const auto count = fetch_units(memory, address, unit, bytes);
+ 	if (count == 0) {
+-		return fetch_fault(tlb_, memory);
++		return fetch_fault(*tlb_, memory);
+ 	}
+ 	const auto output = arm64::gadgets::a32::build(
+ 		{.key = key, .code = bytes.first(count * unit),
+@@ -3977,7 +4029,7 @@ private:
+ 		a32::decode_profile(build_options_),
+ 		block_instruction_count);
+ 	if (output.units == 0) {
+-		return fetch_fault_after(tlb_, memory, address + count * unit);
++		return fetch_fault_after(*tlb_, memory, address + count * unit);
+ 	}
+ 	const auto &built = output.result;
+ 	if (built.program.instruction_count() == 0) {
+@@ -3985,7 +4037,7 @@ private:
+ 		return ::uml::cpu::EngineEvent::illegal_instruction;
+ 	}
+ 	const auto event = arm64::gadgets::execute(
+-		built.program, cpu, tlb_, executed);
++		built.program, cpu, *tlb_, executed);
+ 	/* A memory gadget without a key reports its position, which is 0. */
+ 	if ((cpu.pc & 3U) == 1U)
+ 		cpu.pc = key;
+@@ -4098,7 +4150,7 @@ private:
+ 	std::uint32_t instruction = 0;
+ 	auto encoded = std::as_writable_bytes(std::span{&instruction, 1});
+ 	if (!memory.fetch(cpu.pc, encoded)) {
+-		return fetch_fault(tlb_, memory);
++		return fetch_fault(*tlb_, memory);
+ 	}
+ 
+ 	auto options = build_options_;
+@@ -4120,7 +4172,7 @@ private:
+ 			cpu.access_fp_state();
+ 			const auto event = arm64::gadgets::
+ 				execute_streaming_preserving_native_fp_environment(
+-					built.program, cpu, tlb_, executed,
++					built.program, cpu, *tlb_, executed,
+ 					arm64::sme_profile(
+ 						build_options_.host_capabilities) ==
+ 						arm64::SmeProfile::sme2);
+@@ -4139,7 +4191,7 @@ private:
+ 			instruction);
+ 	if (!transactional) {
+ 		const auto event = arm64::gadgets::execute(
+-			built.program, cpu, tlb_, executed);
++			built.program, cpu, *tlb_, executed);
+ 		correct_terminal_instruction_count(
+ 			built.program, event, cpu.pc, executed);
+ 		cpu.gadget_indirect_miss = nullptr;
+@@ -4159,7 +4211,7 @@ private:
+ 
+ 	std::size_t isolated_executed = 0;
+ 	const auto event = arm64::gadgets::execute(
+-		built.program, isolated, tlb_, isolated_executed);
++		built.program, isolated, *tlb_, isolated_executed);
+ 	if (event != ::uml::cpu::EngineEvent::interrupt &&
+ 	    event != ::uml::cpu::EngineEvent::continued) {
+ 		/* Reserved allocations and other non-executing events retain the
+@@ -4199,17 +4251,17 @@ private:
+ 
+ bool GadgetExecutor::fault_alignment() const noexcept
+ {
+-	return tlb_.fault_alignment != 0;
++	return tlb_->fault_alignment != 0;
+ }
+ 
+ std::uint64_t GadgetExecutor::fault_address() const noexcept
+ {
+-	return tlb_.fault_address;
++	return tlb_->fault_address;
+ }
+ 
+ ::uml::memory::Access GadgetExecutor::fault_access() const noexcept
+ {
+-	return tlb_.fault_access;
++	return tlb_->fault_access;
+ }
+ 
+ std::uint32_t GadgetExecutor::floating_point_syndrome() const noexcept
+diff --git a/darwin/cpu/arm64/gadgets/executor.hpp b/darwin/cpu/arm64/gadgets/executor.hpp
+index 7633d8c..0e39990 100644
+--- a/darwin/cpu/arm64/gadgets/executor.hpp
++++ b/darwin/cpu/arm64/gadgets/executor.hpp
+@@ -72,6 +72,8 @@ public:
+ 	~GadgetExecutor();
+ 	GadgetExecutor(const GadgetExecutor &) = delete;
+ 	GadgetExecutor &operator=(const GadgetExecutor &) = delete;
++	/* ouncarium: this CPU's table of the program's addresses, for the JIT too. */
++	[[nodiscard]] ::uml::memory::Tlb &table_for(unsigned long generation);
+ 	[[nodiscard]] bool begin_execution(unsigned long generation,
+ 					   std::uint64_t guest_pc);
+ 	void end_execution() noexcept;
+@@ -160,6 +162,7 @@ private:
+ 		::uml::memory::StaticGuestMemory &memory);
+ 	[[nodiscard]] BuildResult translate(
+ 		std::uint64_t pc, std::span<const std::uint32_t> window);
++	void select_table(unsigned long generation);
+ 	[[nodiscard]] void *execution_context(unsigned long generation);
+ 	[[nodiscard]] ::uml::cpu::EngineEvent run_trap_enabled_instruction(
+ 		CpuState &cpu, ::uml::memory::StaticGuestMemory &memory,
+@@ -224,7 +227,16 @@ private:
+ 	unsigned long mapping_generation_{};
+ 	std::uint64_t mapping_changes_{};
+ 	std::unique_ptr<ProgramCache> programs_;
+-	::uml::memory::Tlb tlb_;
++	/* The table in use, and those of the address spaces that ran last. */
++	struct KeptTable final {
++		std::unique_ptr<::uml::memory::Tlb> table;
++		std::uint64_t used{};
++		unsigned long generation{};
++	};
++	::uml::memory::Tlb *tlb_{};
++	std::array<KeptTable, 4> tables_{};
++	std::uint64_t table_clock_{};
++	unsigned long table_generation_{};
+ 	CpuState *current_cpu_{};
+ 	void *execution_context_{};
+ 	unsigned long execution_generation_{};
+diff --git a/darwin/cpu/arm64/jit/jit_executor.hpp b/darwin/cpu/arm64/jit/jit_executor.hpp
+index ecf5372..e54af39 100644
+--- a/darwin/cpu/arm64/jit/jit_executor.hpp
++++ b/darwin/cpu/arm64/jit/jit_executor.hpp
+@@ -266,6 +266,8 @@ public:
+ 	 * With `never`, code is made to run as it is stored. */
+ 	enum class NewCode : std::uint8_t { never, waits, leaves };
+ 	void set_new_code(NewCode mode) noexcept;
++	/* ouncarium: before begin_execution(), the table to look addresses up in. */
++	void use_table(::uml::memory::Tlb &table) noexcept;
+ 	[[nodiscard]] bool code_left() const noexcept;
+ 	/* While set, every run_block retires at most one guest instruction. */
+ 	void set_single_step(bool enabled) noexcept;
+diff --git a/darwin/cpu/arm64/jit/jit_executor_a32.cpp b/darwin/cpu/arm64/jit/jit_executor_a32.cpp
+index c224409..43b22c0 100644
+--- a/darwin/cpu/arm64/jit/jit_executor_a32.cpp
++++ b/darwin/cpu/arm64/jit/jit_executor_a32.cpp
+@@ -123,7 +123,7 @@ JitExecutor::Implementation::translate_a32_single(
+     CpuState &cpu, std::uint32_t word, std::size_t &executed) {
+   const auto prefix = executed;
+   const auto result =
+-      uml_arm64_jit_a32_execute(&cpu, &tlb_, word, cpu.pc, cpu.a32_itstate);
++      uml_arm64_jit_a32_execute(&cpu, tlb_, word, cpu.pc, cpu.a32_itstate);
+   const auto [event, retired] = unpack_jit_result(result);
+   executed = prefix + retired;
+ #if UML_JIT_MEASUREMENT
+@@ -133,7 +133,7 @@ JitExecutor::Implementation::translate_a32_single(
+       std::exchange(jit_measurement_a32_helper_calls, std::uint64_t{});
+ #endif
+   if (event == Event::memory_fault)
+-    tlb_.discard(tlb_.fault_address);
++    tlb_->discard(tlb_->fault_address);
+   return event;
+ }
+ 
+@@ -191,7 +191,7 @@ JitExecutor::Implementation::translate_a32_single(
+       host_capabilities_, *cells.host_capabilities};
+   executed = 0;
+   floating_point_syndrome_ = 0;
+-  tlb_.fault_alignment = 0;
++  tlb_->fault_alignment = 0;
+   select_cpu(cpu);
+   const auto sequences =
+       darwin_uml_static_vm_execution_context_sequences(execution_context_);
+@@ -203,13 +203,14 @@ JitExecutor::Implementation::translate_a32_single(
+   cpu.code_sequence = code_sequence_;
+   cpu.code_sequence_seen = sequences.code_changes;
+   const bool mapping_changed = mapping_generation_ != generation ||
++                               tlb_->generation != generation ||
+                                mapping_changes_ != sequences.mapping_changes;
+   if (prepared_memory_ != &memory || mapping_changed) {
+     memory.prepare(generation, sequences.mapping_changes);
+     prepared_memory_ = &memory;
+   }
+   if (mapping_changed) {
+-    tlb_.prepare(generation, sequences.mapping_changes);
++    tlb_->prepare(generation, sequences.mapping_changes);
+     mapping_generation_ = generation;
+     mapping_changes_ = sequences.mapping_changes;
+   }
+@@ -561,7 +562,7 @@ JitExecutor::Implementation::translate_a32_single(
+       link_capabilities |=
+           link_capability(JitLinkCapability::native_fp_environment);
+     chain.link_selector = checked_link_selector(link_capabilities);
+-    const auto result = function(&cpu, &tlb_, &chain);
++    const auto result = function(&cpu, tlb_, &chain);
+     if (tracked_stores)
+       jit::semantic::invalidate_store_ranges(
+           cpu, std::span<const JitStoreRange>{tracked_store_ranges_}.first(
+@@ -572,7 +573,7 @@ JitExecutor::Implementation::translate_a32_single(
+                    static_cast<std::size_t>(chain.remaining_instructions) +
+                current_executed;
+     if (event == Event::memory_fault)
+-      tlb_.discard(tlb_.fault_address);
++      tlb_->discard(tlb_->fault_address);
+ #if UML_JIT_MEASUREMENT
+     measurement_.a32_retired += executed;
+     measurement_.a32_held_dispatches += tracked_stores;
+diff --git a/darwin/cpu/arm64/jit/jit_executor_execution.cpp b/darwin/cpu/arm64/jit/jit_executor_execution.cpp
+index af95384..5aa304f 100644
+--- a/darwin/cpu/arm64/jit/jit_executor_execution.cpp
++++ b/darwin/cpu/arm64/jit/jit_executor_execution.cpp
+@@ -56,7 +56,7 @@ template <bool Aot>
+       host_capabilities_, *cells.host_capabilities};
+   executed = 0;
+   floating_point_syndrome_ = 0;
+-  tlb_.fault_alignment = 0;
++  tlb_->fault_alignment = 0;
+   select_cpu(cpu);
+   const auto sequences =
+       darwin_uml_static_vm_execution_context_sequences(execution_context_);
+@@ -68,6 +68,7 @@ template <bool Aot>
+   cpu.code_sequence = code_sequence_;
+   cpu.code_sequence_seen = sequences.code_changes;
+   const bool mapping_changed = mapping_generation_ != generation ||
++                               tlb_->generation != generation ||
+                                mapping_changes_ != sequences.mapping_changes;
+   /* StaticGuestMemory belongs to the task-carrier thread, while a pooled JIT
+    * executor may serve a different carrier on its next guest entry. Prepare
+@@ -78,7 +79,7 @@ template <bool Aot>
+     prepared_memory_ = &memory;
+   }
+   if (mapping_changed) {
+-    tlb_.prepare(generation, sequences.mapping_changes);
++    tlb_->prepare(generation, sequences.mapping_changes);
+     mapping_generation_ = generation;
+     mapping_changes_ = sequences.mapping_changes;
+   }
+@@ -431,7 +432,7 @@ JitExecutor::Implementation::store_single_translation(
+ #if UML_JIT_RUNTIME_DIAGNOSTICS
+   count_dispatch();
+ #endif
+-  const auto result = translation.function(&target, &tlb_, &chain);
++  const auto result = translation.function(&target, tlb_, &chain);
+   if (restore_environment)
+     arm64::restore_native_fp_environment(target);
+   if (tracked_stores)
+@@ -443,7 +444,7 @@ JitExecutor::Implementation::store_single_translation(
+   deferred_exclusive = chain.deferred_exclusive_instruction;
+   const auto event = unpacked.event;
+   if (event == Event::memory_fault)
+-    tlb_.discard(tlb_.fault_address);
++    tlb_->discard(tlb_->fault_address);
+   return event;
+ }
+ 
+@@ -497,11 +498,11 @@ void JitExecutor::Implementation::reconcile_reservation(
+ JitExecutor::Implementation::run_deferred_exclusive_instruction(
+     CpuState &cpu, std::uint32_t instruction, std::size_t &executed) {
+   const auto result =
+-      uml_arm64_jit_execute_exclusive(&cpu, &tlb_, instruction);
++      uml_arm64_jit_execute_exclusive(&cpu, tlb_, instruction);
+   const auto [event, retired] = unpack_jit_result(result);
+   executed = retired;
+   if (event == Event::memory_fault)
+-    tlb_.discard(tlb_.fault_address);
++    tlb_->discard(tlb_->fault_address);
+   return event;
+ }
+ 
+@@ -668,7 +669,7 @@ struct JitExecutor::Implementation::AotHost final {
+       return std::nullopt;
+ #if UML_JIT_MEASUREMENT
+     const auto entered = ::uml::cpu::arm64::aot::enter(
+-        cpu, executor.tlb_, hit, budget, cross);
++        cpu, *executor.tlb_, hit, budget, cross);
+     if (!entered)
+       return std::nullopt;
+     ++executor.measurement_.aot_entries;
+@@ -676,7 +677,7 @@ struct JitExecutor::Implementation::AotHost final {
+         entered->reason == ::uml::cpu::arm64::aot::Reason::budget;
+     return entered;
+ #else
+-    return ::uml::cpu::arm64::aot::enter(cpu, executor.tlb_, hit, budget,
++    return ::uml::cpu::arm64::aot::enter(cpu, *executor.tlb_, hit, budget,
+                                          cross);
+ #endif
+   }
+diff --git a/darwin/cpu/arm64/jit/jit_executor_internal.hpp b/darwin/cpu/arm64/jit/jit_executor_internal.hpp
+index 3ca1a3c..84bc637 100644
+--- a/darwin/cpu/arm64/jit/jit_executor_internal.hpp
++++ b/darwin/cpu/arm64/jit/jit_executor_internal.hpp
+@@ -77,6 +77,7 @@ public:
+   );
+   ~Implementation();
+ 
++  void use_table(Tlb &table) noexcept;
+   void set_new_code(JitExecutor::NewCode mode) noexcept {
+     new_code_ = mode;
+     code_left_ = false;
+@@ -202,8 +203,8 @@ private:
+    * TLB, for the entry to report as Event::memory_fault. */
+   void record_fetch_fault(StaticGuestMemory &memory) noexcept {
+     const auto fault = memory.last_fault();
+-    tlb_.fault_address = fault.address;
+-    tlb_.fault_access = ::uml::memory::translated_access(fault.access);
++    tlb_->fault_address = fault.address;
++    tlb_->fault_access = ::uml::memory::translated_access(fault.access);
+   }
+   /* The translation of one instruction, built by a compiler for it, stored
+    * in the single-instruction arena. Empty when it is not exactly one
+@@ -516,7 +517,10 @@ private:
+   /* The containers of the block compilations and of the tracked variants
+    * (the single-instruction translations take the heap). */
+   jit::CompileArena compile_arena_;
+-  Tlb tlb_;
++  /* ouncarium: the table of the interpreter on this CPU (use_table()), so that
++   * each finds what the other looked up. One of its own only without that. */
++  std::unique_ptr<Tlb> own_tlb_;
++  Tlb *tlb_{};
+   void *execution_context_{};
+   unsigned long execution_generation_{};
+   /* The execution context's code-change sequence, which every run
+diff --git a/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp b/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp
+index 8cd2597..ae46101 100644
+--- a/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp
++++ b/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp
+@@ -85,7 +85,6 @@ JitExecutor::Implementation::Implementation(
+   // Leave at least 16 KiB of the fixed 64 KiB executor allowance for its
+   // allocation and publication-registry bookkeeping in every build flavor.
+   static_assert(sizeof(Implementation) <= sizeof(Tlb) + 48U * 1024U);
+-  tlb_.unaligned_atomics = host_capabilities_.has(ArmFeature::lse2);
+ #if UML_JIT_RUNTIME_DIAGNOSTICS
+   cache_validation_diagnostics_.compile_arena_capacity =
+       compile_arena_.capacity();
+@@ -161,7 +160,6 @@ JitExecutor::Implementation::~Implementation() {
+   }
+   release_current_reservation();
+   unregister_jit_store_participant(store_participant_);
+-  tlb_.execution_context = nullptr;
+   darwin_uml_static_vm_execution_context_destroy(execution_context_);
+ }
+ 
+@@ -171,6 +169,13 @@ JitExecutor::Implementation::~Implementation() {
+       !single_instruction_arena_.valid())
+     return false;
+   prepared_memory_ = nullptr;
++  if (tlb_ == nullptr) {
++    own_tlb_.reset(new (std::nothrow) Tlb);
++    if (own_tlb_ == nullptr)
++      return false;
++    own_tlb_->unaligned_atomics = host_capabilities_.has(ArmFeature::lse2);
++    tlb_ = own_tlb_.get();
++  }
+   auto *context = execution_context(generation);
+   if (context == nullptr ||
+       darwin_uml_static_vm_execution_context_begin(context, guest_pc) != 0)
+@@ -203,11 +208,11 @@ void JitExecutor::Implementation::end_execution() noexcept {
+ [[nodiscard]] bool JitExecutor::Implementation::preempted() const noexcept { return preempted_; }
+ 
+ [[nodiscard]] std::uint64_t JitExecutor::Implementation::fault_address() const noexcept {
+-  return tlb_.fault_address;
++  return tlb_->fault_address;
+ }
+ 
+ bool JitExecutor::Implementation::fault_alignment() const noexcept {
+-  return tlb_.fault_alignment != 0;
++  return tlb_->fault_alignment != 0;
+ }
+ 
+ bool JitExecutor::fault_alignment() const noexcept {
+@@ -215,7 +220,7 @@ bool JitExecutor::fault_alignment() const noexcept {
+ }
+ 
+ [[nodiscard]] Access JitExecutor::Implementation::fault_access() const noexcept {
+-  return tlb_.fault_access;
++  return tlb_->fault_access;
+ }
+ 
+ [[nodiscard]] std::uint32_t JitExecutor::Implementation::floating_point_syndrome() const noexcept {
+@@ -241,7 +246,7 @@ JitExecutor::Implementation::indirect_link_diagnostics() const noexcept {
+ [[nodiscard]] bool
+ JitExecutor::Implementation::tlb_fills_through_execution_context() const noexcept {
+   return execution_context_ != nullptr &&
+-         tlb_.execution_context == execution_context_;
++         tlb_->execution_context == execution_context_;
+ }
+ #endif
+ 
+@@ -294,6 +299,11 @@ JitExecutor::JitExecutor(JitExecutorOptions options,
+ 
+ JitExecutor::~JitExecutor() = default;
+ 
++void JitExecutor::use_table(::uml::memory::Tlb &table) noexcept {
++  if (implementation_ != nullptr)
++    implementation_->use_table(table);
++}
++
+ void JitExecutor::set_new_code(NewCode mode) noexcept {
+   if (implementation_ != nullptr)
+     implementation_->set_new_code(mode);
+diff --git a/darwin/cpu/arm64/jit/jit_executor_linking.cpp b/darwin/cpu/arm64/jit/jit_executor_linking.cpp
+index 8be17da..a375c06 100644
+--- a/darwin/cpu/arm64/jit/jit_executor_linking.cpp
++++ b/darwin/cpu/arm64/jit/jit_executor_linking.cpp
+@@ -8,16 +8,18 @@
+ namespace uml::cpu::arm64 {
+ 
+ [[nodiscard]] void *JitExecutor::Implementation::execution_context(unsigned long generation) {
+-  if (execution_context_ != nullptr && execution_generation_ == generation)
++  if (execution_context_ != nullptr && execution_generation_ == generation) {
++    tlb_->execution_context = execution_context_;
+     return execution_context_;
++  }
+   /* The TLB fills a miss through the context while it is entered, so it
+    * lets go of one that is replaced before it is destroyed. */
+-  tlb_.execution_context = nullptr;
++  tlb_->execution_context = nullptr;
+   darwin_uml_static_vm_execution_context_destroy(execution_context_);
+   execution_context_ =
+       darwin_uml_static_vm_execution_context_create(generation);
+   execution_generation_ = execution_context_ != nullptr ? generation : 0;
+-  tlb_.execution_context = execution_context_;
++  tlb_->execution_context = execution_context_;
+   const auto *sequence =
+       execution_context_ != nullptr
+           ? darwin_uml_static_vm_execution_context_code_sequence(
+@@ -27,6 +29,12 @@ namespace uml::cpu::arm64 {
+   return execution_context_;
+ }
+ 
++void JitExecutor::Implementation::use_table(Tlb &table) noexcept {
++  tlb_ = &table;
++  /* The code strips the tags of addresses itself. */
++  tlb_->tagged_addresses = false;
++}
++
+ [[nodiscard]] const void *
+ JitExecutor::Implementation::resolve_block_link(void *context, std::uint64_t pc) {
+   return static_cast<Implementation *>(context)->link_for(pc);
+diff --git a/darwin/cpu/arm64/jit/jit_executor_v2.cpp b/darwin/cpu/arm64/jit/jit_executor_v2.cpp
+index 6680c0d..5c18cd2 100644
+--- a/darwin/cpu/arm64/jit/jit_executor_v2.cpp
++++ b/darwin/cpu/arm64/jit/jit_executor_v2.cpp
+@@ -401,6 +401,7 @@ void JitExecutor::Implementation::v2_prepare_dispatch(
+     unsigned long generation, std::uint64_t code_changes) {
+   auto &links = *v2_context_->links;
+   if (links.reset_pending) {
++    ouncarium::count(ouncarium::Count::thrown_away);
+     /* A table of links was full: nothing has been entered since, and the
+      * dispatcher is where the cache and the arena are recycled. */
+ #if UML_JIT_RUNTIME_DIAGNOSTICS
+@@ -857,7 +858,7 @@ void JitExecutor::Implementation::prepare_v2_fp_state(CpuState &cpu,
+   measuring = &measurement_;
+ #endif
+   /* The AOT step never chains and runs only what the unit holds. */
+-  const auto result = v2::enter(cpu, tlb_, *v2_context_, code,
++  const auto result = v2::enter(cpu, *tlb_, *v2_context_, code,
+                                 block.instruction_count, one_block, tracked);
+ #if UML_JIT_RUNTIME_DIAGNOSTICS
+   counting = nullptr;
+@@ -896,7 +897,7 @@ void JitExecutor::Implementation::prepare_v2_fp_state(CpuState &cpu,
+   }
+ #endif
+   if (event == Event::memory_fault)
+-    tlb_.discard(tlb_.fault_address);
++    tlb_->discard(tlb_->fault_address);
+   /* The stores the unit made, before the reservation is looked at and before
+    * the deferred atomic runs: a store to the reserved granule fails the
+    * store-exclusive that follows it. */
+@@ -984,6 +985,8 @@ JitExecutor::Implementation::v2_tracked_unit(
+   cache_validation_diagnostics_.v2_deferred_under_publication +=
+       current_jit_store_participant != nullptr;
+ #endif
++  const ouncarium::Now now{ouncarium::Doing::atomics};
++  ouncarium::count(ouncarium::Count::atomics);
+   const auto deferred = v2_context_->deferred_exclusive;
+   const auto retired_prefix = executed;
+   /* The words before it are a dispatch of their own as far as the age of a
+@@ -1171,7 +1174,7 @@ void JitExecutor::Implementation::note_v2_status(V2Status status) noexcept {
+     }
+     if (sequences.mapping_changes != mapping_changes_) {
+       memory.prepare(generation, sequences.mapping_changes);
+-      tlb_.prepare(generation, sequences.mapping_changes);
++      tlb_->prepare(generation, sequences.mapping_changes);
+       mapping_changes_ = sequences.mapping_changes;
+     }
+     std::uint32_t instruction{};

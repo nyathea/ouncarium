@@ -40,7 +40,8 @@ CONFIG_NULL_CHAN=y
 CONFIG_PAGE_SIZE_4KB=y
 # The host engine runs on the task stacks.
 CONFIG_KERNEL_STACK_ORDER=4
-CONFIG_CC_OPTIMIZE_FOR_SIZE=y
+# The kernel is about 15% of the CPU's time on the console.
+CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y
 CONFIG_FRAME_POINTER=y
 CONFIG_KALLSYMS=y
 # CONFIG_STDERR_CONSOLE is not set

@@ -1,0 +1,592 @@
+Exclusive loads and stores on the value, as the interpreter does them: the load keeps
+the address and what it read, and the store is one compare-and-swap. Before, each pair
+that the JIT could not put into one unit stopped all other CPUs.
+
+diff --git a/darwin/cpu/arm64/jit/jit_semantic_atomic.cpp b/darwin/cpu/arm64/jit/jit_semantic_atomic.cpp
+index cc2e509..e04b322 100644
+--- a/darwin/cpu/arm64/jit/jit_semantic_atomic.cpp
++++ b/darwin/cpu/arm64/jit/jit_semantic_atomic.cpp
+@@ -235,7 +235,7 @@ RunResult load_store_compare_swap(CpuState &cpu,
+ 	const bool acquire = (instruction & 0x0040'0000U) != 0 &&
+ 		compare_register != 31U;
+ 	const bool release = (instruction & 0x0000'8000U) != 0;
+-	std::scoped_lock lock{exclusive_memory_mutex};
++	const ReservationLock lock;
+ 	std::uint64_t observed = 0;
+ 	std::uintptr_t key = 0;
+ 	if (!atomic_compare_swap_value(memory, address, size, compare, replacement,
+@@ -283,7 +283,7 @@ RunResult load_store_compare_swap_pair(CpuState &cpu,
+ 		replacement_register + 1, false);
+ 	const bool acquire = (instruction & 0x0040'0000U) != 0;
+ 	const bool release = (instruction & 0x0000'8000U) != 0;
+-	std::scoped_lock lock{exclusive_memory_mutex};
++	const ReservationLock lock;
+ 	std::uint64_t observed_first = 0;
+ 	std::uint64_t observed_second = 0;
+ 	std::uintptr_t key = 0;
+@@ -322,7 +322,7 @@ RunResult load_store_atomic(CpuState &cpu, GuestMemory &memory,
+ 	const bool acquire = (instruction & 0x0080'0000U) != 0 &&
+ 		destination != 31U;
+ 	const bool release = (instruction & 0x0040'0000U) != 0;
+-	std::scoped_lock lock{exclusive_memory_mutex};
++	const ReservationLock lock;
+ 	std::uint64_t observed = 0;
+ 	std::uintptr_t key = 0;
+ 	if (!atomic_rmw_value(memory, address, size, operation, operand, acquire,
+diff --git a/darwin/cpu/arm64/jit/jit_semantic_memory.cpp b/darwin/cpu/arm64/jit/jit_semantic_memory.cpp
+index b45c459..8364e5b 100644
+--- a/darwin/cpu/arm64/jit/jit_semantic_memory.cpp
++++ b/darwin/cpu/arm64/jit/jit_semantic_memory.cpp
+@@ -298,6 +298,12 @@ uml_arm64_jit_execute_exclusive(CpuState *cpu, Tlb *tlb,
+   const bool completes_reservation =
+       handler == jit::semantic::load_store_exclusive &&
+       (instruction & 0x00c0'0000U) == 0U;
++  if (establishes_reservation || completes_reservation) {
++    JitSemanticMemory memory{*tlb};
++    if (const auto result = jit::semantic::exclusive_on_the_value(
++            *cpu, memory, instruction))
++      return semantic_result(*tlb, memory, *result);
++  }
+   const bool uses_software_reservation =
+       establishes_reservation || cpu->exclusive_size != 0U;
+   const auto execute = [&]() noexcept {
+diff --git a/darwin/cpu/arm64/jit/jit_semantic_reservation.cpp b/darwin/cpu/arm64/jit/jit_semantic_reservation.cpp
+index c135080..f877513 100644
+--- a/darwin/cpu/arm64/jit/jit_semantic_reservation.cpp
++++ b/darwin/cpu/arm64/jit/jit_semantic_reservation.cpp
+@@ -305,6 +305,101 @@ template<typename Result>
+ 	return AtomicStoreResult::stored;
+ }
+ 
++std::optional<RunResult> exclusive_on_the_value(CpuState &cpu,
++	GuestMemory &memory, std::uint32_t instruction) noexcept
++{
++	const bool load = (instruction & 0x0040'0000U) != 0U;
++	const bool pair = (instruction & 0x0020'0000U) != 0U;
++	const unsigned size_code = instruction >> 30;
++	const unsigned status = (instruction >> 16) & 31U;
++	const unsigned second = (instruction >> 10) & 31U;
++	const unsigned base = (instruction >> 5) & 31U;
++	const unsigned first = instruction & 31U;
++	const bool ordered = (instruction & 0x8000U) != 0U;
++	if ((instruction & 0x3f80'0000U) != 0x0800'0000U ||
++	    (pair ? size_code < 2U || (load && first == second) : second != 31U) ||
++	    (load && status != 31U) ||
++	    !host_capabilities().has(ArmFeature::lse))
++		return std::nullopt;
++	const std::size_t size = std::size_t{1} << (size_code + (pair ? 1U : 0U));
++	const auto tagged = cpu.read_register(base, true);
++	const auto address = cpu.untag_data_address(tagged);
++	if ((base == 31U && (tagged & 15U) != 0U) || address % size != 0U)
++		return std::nullopt;
++	auto *pointer = memory.atomic_pointer(address, size,
++		load ? MemoryAccess::read : MemoryAccess::write);
++	if (pointer == nullptr)
++		return memory_fault(address, instruction, !load);
++	const auto pc = cpu.pc;
++	const auto host = reinterpret_cast<std::uintptr_t>(pointer);
++	constexpr auto order = std::memory_order_seq_cst;
++	/* A pair of words is one doubleword to the host. */
++	const bool words = pair && size == 8U;
++	if (load) {
++		std::uint64_t value = 0;
++		std::uint64_t value2 = 0;
++		switch (size) {
++		case 1: value = atomic_load_at<std::uint8_t>(pointer, order); break;
++		case 2: value = atomic_load_at<std::uint16_t>(pointer, order); break;
++		case 4: value = atomic_load_at<std::uint32_t>(pointer, order); break;
++		case 8: value = atomic_load_at<std::uint64_t>(pointer, order); break;
++		default:
++			atomic_load_pair_128_at(pointer, value, value2);
++			if (ordered)
++				std::atomic_thread_fence(std::memory_order_acquire);
++			break;
++		}
++		if (words) {
++			value2 = value >> 32;
++			value &= 0xffff'ffffU;
++		}
++		cpu.write_register(first, value, false);
++		if (pair)
++			cpu.write_register(second, value2, false);
++		cpu.exclusive_key = host;
++		cpu.exclusive_value = value;
++		cpu.exclusive_value2 = value2;
++		cpu.exclusive_size = 0;
++		cpu.jit_reservation.cleared = false;
++	} else {
++		bool stored = cpu.exclusive_size == 0U && cpu.exclusive_key == host;
++		cpu.exclusive_key = 0;
++		cpu.exclusive_size = 0;
++		if (stored) {
++			auto expected = cpu.exclusive_value;
++			auto value = cpu.read_register(first, false);
++			const auto value2 = pair ? cpu.read_register(second, false) : 0U;
++			if (words) {
++				expected |= cpu.exclusive_value2 << 32;
++				value = (value & 0xffff'ffffU) | (value2 << 32);
++			}
++			constexpr auto failure = std::memory_order_relaxed;
++			std::uint64_t observed = 0;
++			std::uint64_t observed2 = cpu.exclusive_value2;
++			switch (size) {
++			case 1: observed = atomic_compare_swap_at<std::uint8_t>(pointer,
++				expected, value, order, failure); break;
++			case 2: observed = atomic_compare_swap_at<std::uint16_t>(pointer,
++				expected, value, order, failure); break;
++			case 4: observed = atomic_compare_swap_at<std::uint32_t>(pointer,
++				expected, value, order, failure); break;
++			case 8: observed = atomic_compare_swap_at<std::uint64_t>(pointer,
++				expected, value, order, failure); break;
++			default:
++				atomic_compare_swap_pair_128_at(pointer, expected,
++					cpu.exclusive_value2, value, value2, observed,
++					observed2);
++				break;
++			}
++			stored = observed == expected &&
++				observed2 == cpu.exclusive_value2;
++		}
++		cpu.write_register(status, stored ? 0U : 1U, false);
++	}
++	cpu.pc += 4;
++	return continue_after(pc, instruction);
++}
++
+ [[nodiscard]] AtomicStoreResult atomic_store_exclusive_value(
+ 	GuestMemory &memory, std::uint64_t address, std::size_t size,
+ 	const MonitoredValue &monitored, std::uint64_t value,
+diff --git a/darwin/cpu/arm64/jit/jit_semantic_reservation.hpp b/darwin/cpu/arm64/jit/jit_semantic_reservation.hpp
+index d7a49a4..23733a9 100644
+--- a/darwin/cpu/arm64/jit/jit_semantic_reservation.hpp
++++ b/darwin/cpu/arm64/jit/jit_semantic_reservation.hpp
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #pragma once
+ 
++#include "jit_publication.hpp"
+ #include "jit_runtime_contract.hpp"
++#include "jit_semantic_instructions.hpp"
+ 
+ #include "cpu/arm64/cpu_state.hpp"
+ #include "cpu/arm64/memory.hpp"
+@@ -9,6 +11,7 @@
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
++#include <optional>
+ #include <span>
+ 
+ /*
+@@ -50,6 +53,36 @@ private:
+ 
+ extern ExclusiveMemoryMutex exclusive_memory_mutex;
+ 
++/* Held only while some vCPU has a software reservation, which an A64 guest makes
++ * only with an exclusive load that is not naturally aligned. Without one there is
++ * nothing to keep in step with an atomic: it is one host atomic already. */
++class ReservationLock final {
++public:
++	ReservationLock() noexcept
++		: held_{active_jit_reservations.load(std::memory_order_seq_cst) != 0U}
++	{
++		if (held_)
++			exclusive_memory_mutex.lock();
++	}
++	~ReservationLock()
++	{
++		if (held_)
++			exclusive_memory_mutex.unlock();
++	}
++	ReservationLock(const ReservationLock &) = delete;
++	ReservationLock &operator=(const ReservationLock &) = delete;
++
++private:
++	const bool held_;
++};
++
++/* LDXR, STXR, LDXP, STXP and their ordered forms on the recorded value, as units
++ * run them (v2_exclusive.hpp), for the words and the misses those leave to the
++ * dispatcher. Nothing for an address that is not naturally aligned, a host
++ * without FEAT_LSE and every other instruction. */
++[[nodiscard]] std::optional<RunResult> exclusive_on_the_value(
++	CpuState &cpu, GuestMemory &memory, std::uint32_t instruction) noexcept;
++
+ enum class AtomicStoreResult {
+ 	stored,
+ 	reservation_mismatch,
+diff --git a/darwin/cpu/arm64/jit/v2/v2_compiler.cpp b/darwin/cpu/arm64/jit/v2/v2_compiler.cpp
+index a33441d..7a3d518 100644
+--- a/darwin/cpu/arm64/jit/v2/v2_compiler.cpp
++++ b/darwin/cpu/arm64/jit/v2/v2_compiler.cpp
+@@ -315,7 +315,7 @@ using ::uml::cpu::HostCapabilities;
+         return stage == MopsStage::main ? Decoded{Kind::hint, {}} : Decoded{Kind::mops_end, {}};
+     /* LDXR, STXR and the other exclusives that no run fuses, and CASP. */
+     if (is_deferred_exclusive(word))
+-        return Decoded{Kind::exclusive, {}};
++        return Decoded{runs_on_the_value(word) ? Kind::exclusive : Kind::exclusive_end, {}};
+     /* Barriers and the system registers v2 lowers. */
+     if (const auto form = decode_system(word, sme_mode))
+         return Decoded{form->ends_unit() ? Kind::system_end : Kind::system, {}, {}, {}, *form};
+@@ -333,7 +333,8 @@ using ::uml::cpu::HostCapabilities;
+         kind != Kind::sm0_spill && kind != Kind::streaming_data &&
+         kind != Kind::streaming_movprfx && kind != Kind::streaming_memory &&
+         kind != Kind::streaming_fp_memory && kind != Kind::fp_data && kind != Kind::cssc &&
+-        kind != Kind::system && kind != Kind::hint && kind != Kind::pacga && kind != Kind::xpac;
++        kind != Kind::system && kind != Kind::hint && kind != Kind::pacga && kind != Kind::xpac &&
++        kind != Kind::exclusive;
+ }
+ 
+ /* B.cond, CBZ, CBNZ, TBZ and TBNZ: a unit goes on past them. */
+@@ -786,6 +787,7 @@ void lower_branch(
+     case Kind::system_end:
+     case Kind::mops_end:
+     case Kind::exclusive:
++    case Kind::exclusive_end:
+     case Kind::unlowered:
+         break;
+     }
+@@ -977,9 +979,9 @@ UnitSpan scan_unit(std::span<const std::uint32_t> words, bool tracked, std::uint
+             return {length + sequence};
+         }
+         /* A load-exclusive that follows other words begins the next unit,
+-		 * where a run of it is found; it is then a unit of its own, the
+-		 * dispatcher's, when none is. */
+-        if (decoded->kind == Kind::exclusive && length != 0 && begins_exclusive_run(words[length]))
++		 * where a run of it is found. */
++        if ((decoded->kind == Kind::exclusive || decoded->kind == Kind::exclusive_end) &&
++            length != 0 && begins_exclusive_run(words[length]))
+             break;
+         plan.push(*decoded);
+         ++length;
+@@ -1154,6 +1156,9 @@ void lower_unit(
+             lower_hint(unit, words[index]);
+             break;
+         case Kind::exclusive:
++            lower_exclusive_on_the_value(unit, words[index], index);
++            break;
++        case Kind::exclusive_end:
+             lower_deferred_exclusive(unit, words[index], index);
+             ended = true;
+             break;
+diff --git a/darwin/cpu/arm64/jit/v2/v2_exclusive.cpp b/darwin/cpu/arm64/jit/v2/v2_exclusive.cpp
+index 159e4a8..a944938 100644
+--- a/darwin/cpu/arm64/jit/v2/v2_exclusive.cpp
++++ b/darwin/cpu/arm64/jit/v2/v2_exclusive.cpp
+@@ -28,6 +28,8 @@ constexpr unsigned registers_offset = offsetof(CpuState, registers);
+ constexpr unsigned nzcv_offset = offsetof(CpuState, nzcv);
+ constexpr unsigned exclusive_size_offset = offsetof(CpuState, exclusive_size);
+ constexpr unsigned exclusive_key_offset = offsetof(CpuState, exclusive_key);
++constexpr unsigned exclusive_value_offset = offsetof(CpuState, exclusive_value);
++constexpr unsigned exclusive_value2_offset = offsetof(CpuState, exclusive_value2);
+ constexpr unsigned reservation_cleared = reservation_cleared_offset;
+ static_assert(registers_offset % 8U == 0U && registers_offset + 31U * 8U < 32760U);
+ static_assert(nzcv_offset % 4U == 0U && nzcv_offset < 4U * 4096U);
+@@ -41,6 +43,26 @@ constexpr std::uint32_t clrex = 0xd503'3f5fU;
+ {
+ 	return 0xd51b'4200U | rt;
+ }
++/* CLZ x[rd], x[rn]. */
++[[nodiscard]] constexpr std::uint32_t count_leading_zeros(unsigned rd,
++							  unsigned rn) noexcept
++{
++	return 0xdac0'1000U | (rn << 5U) | rd;
++}
++/* EOR x[rd], x[rn], #1. */
++[[nodiscard]] constexpr std::uint32_t flip_low_bit(unsigned rd, unsigned rn) noexcept
++{
++	return 0xd240'0000U | (rn << 5U) | rd;
++}
++/* CAS or CASL of 1 << `size` bytes: x[rs] is compared and receives what was
++ * there, x[rt] is stored at [x[rn]]. */
++[[nodiscard]] constexpr std::uint32_t compare_swap(unsigned size, bool release,
++						   unsigned rs, unsigned rn,
++						   unsigned rt) noexcept
++{
++	return (size << 30U) | 0x08a0'7c00U | (rs << 16U) |
++	       (release ? 1U << 15U : 0U) | (rn << 5U) | rt;
++}
+ /* STRB wzr, [x[rn], #offset]. */
+ [[nodiscard]] constexpr std::uint32_t store_byte_zero(unsigned rn,
+ 						      unsigned offset) noexcept
+@@ -191,6 +213,140 @@ void lower_deferred_exclusive(UnitBuilder &unit, std::uint32_t word,
+ 	unit.add_site(static_cast<std::uint16_t>(leave), no_word, site);
+ }
+ 
++bool runs_on_the_value(std::uint32_t word) noexcept
++{
++	if (!::uml::cpu::host_capabilities().has(::uml::cpu::ArmFeature::lse))
++		return false;
++	/* CASP has bit 31 clear where the pairs of exclusives have it set. */
++	const bool pair = (word & 0x0020'0000U) != 0U;
++	if (pair && (word & 0x8000'0000U) == 0U)
++		return false;
++	if ((word & 0x0040'0000U) != 0U)
++		return true;
++	/* The host has no compare-and-swap of two registers that the scratch
++	 * registers could serve. A status that is the value's or the address's
++	 * register is constrained unpredictable, and the helper's. */
++	const unsigned status = (word >> 16U) & 31U;
++	return !pair && (status == 31U || (status != (word & 31U) &&
++					   status != ((word >> 5U) & 31U)));
++}
++
++void lower_exclusive_on_the_value(UnitBuilder &unit, std::uint32_t word,
++				  std::uint32_t index) noexcept
++{
++	const bool load = (word & 0x0040'0000U) != 0U;
++	const bool pair = (word & 0x0020'0000U) != 0U;
++	const unsigned size = word >> 30U;
++	const unsigned bytes = 1U << (size + (pair ? 1U : 0U));
++	const unsigned rt = word & 31U;
++	const unsigned rn = (word >> 5U) & 31U;
++	const bool sp_base = rn == 31U;
++	/* The address as an atomic's: SP's alignment or the access's own, and the
++	 * probe, whose miss is refilled and goes on. What is not served is the
++	 * helper's, after the unit's words before it. */
++	std::uint16_t sp_branch = no_word;
++	if (sp_base && !unit.sp_proven()) {
++		sp_branch = static_cast<std::uint16_t>(probe::emit_sp_check(unit));
++		unit.prove_sp();
++	}
++	const auto base = probe::address_register(unit, rn, t0);
++	probe::emit_address(unit, base, 0);
++	std::uint16_t align_branch = no_word;
++	if (!sp_base && bytes > 1U) {
++		unit.emit(encode::and_low_bits(t1, t0, std::countr_zero(bytes)));
++		align_branch = static_cast<std::uint16_t>(unit.emit_forward(
++			encode::compare_nonzero(t1), FixupKind::condition19));
++	}
++	const auto miss =
++		static_cast<std::uint16_t>(probe::emit_probe(unit, !load, bytes, true));
++	const auto resume = static_cast<std::uint16_t>(unit.here());
++	unit.emit(encode::add_shifted(t0, t0, t2, 0));
++
++	/* A register of the frame's, and the zero register, whose value the record
++	 * needs as well, are loaded in a scratch register. */
++	const auto loaded_in = [](unsigned guest, unsigned scratch) {
++		return guest == 31U || probe::is_virtual(guest) ? scratch : guest;
++	};
++	if (load) {
++		const unsigned rt2 = (word >> 10U) & 31U;
++		const auto first = loaded_in(rt, t1);
++		const auto second = pair ? loaded_in(rt2, t2) : 31U;
++		constexpr std::uint32_t operand_fields =
++			(31U << 10U) | (31U << 5U) | 31U;
++		unit.emit((word & ~operand_fields) | (second << 10U) | (t0 << 5U) |
++			  first);
++		const unsigned cpu = pair ? t0 : t2;
++		if (pair)
++			unit.emit(encode::store_sp(t0, UML_V2_SLOT_SPILL));
++		unit.emit(encode::load_sp(cpu, UML_V2_SLOT_CPU));
++		unit.emit(encode::store_x(first, cpu, exclusive_value_offset));
++		if (first == t1 && rt != 31U)
++			unit.store_guest(t1, rt);
++		if (pair) {
++			unit.emit(encode::store_x(second, cpu, exclusive_value2_offset));
++			if (second == t2 && rt2 != 31U)
++				unit.store_guest(t2, rt2);
++			unit.emit(encode::load_sp(t1, UML_V2_SLOT_SPILL));
++			unit.emit(encode::store_x(t1, cpu, exclusive_key_offset));
++		} else {
++			unit.emit(encode::store_x(t0, cpu, exclusive_key_offset));
++		}
++		unit.emit(store_byte_zero(cpu, exclusive_size_offset));
++		unit.emit(store_byte_zero(cpu, reservation_cleared));
++	} else {
++		const unsigned status = (word >> 16U) & 31U;
++		const bool release = (word & 0x8000U) != 0U;
++		/* Scratch2 is zero exactly when the store was made. The guest's flags
++		 * are the host's, so nothing here writes them. */
++		unit.emit(encode::load_sp(t1, UML_V2_SLOT_CPU));
++		unit.emit(encode::load_x(t2, t1, exclusive_key_offset));
++		unit.emit(encode::store_x(31, t1, exclusive_key_offset));
++		unit.emit(store_byte_zero(t1, exclusive_size_offset));
++		unit.emit(encode::eor_shifted_right(t2, t2, t0, 0));
++		const auto failed = unit.emit_forward(encode::compare_nonzero(t2),
++						      FixupKind::condition19);
++		unit.emit(encode::load_x(t1, t1, exclusive_value_offset));
++		if (rt != 31U && probe::is_virtual(rt)) {
++			unit.emit(encode::store_sp(t1, UML_V2_SLOT_SPILL));
++			unit.load_guest(t2, rt);
++			unit.emit(compare_swap(size, release, t1, t0, t2));
++			unit.emit(encode::load_sp(t2, UML_V2_SLOT_SPILL));
++		} else {
++			unit.emit(encode::move_x(t2, t1));
++			unit.emit(compare_swap(size, release, t1, t0, rt));
++		}
++		unit.emit(encode::eor_shifted_right(t2, t2, t1, 0));
++		unit.bind_forward(failed);
++		/* 64 zeros: bit 6 of their count is one for a store that was made. */
++		unit.emit(count_leading_zeros(t2, t2));
++		unit.emit(encode::ubfx(t2, t2, 6, 1));
++		if (status != 31U) {
++			const auto result = loaded_in(status, t1);
++			unit.emit(flip_low_bit(result, t2));
++			if (result == t1)
++				unit.store_guest(t1, status);
++		}
++		if (unit.tracking()) {
++			const auto nothing = unit.emit_forward(
++				encode::compare_zero(t2), FixupKind::condition19);
++			unit.record_store(index, bytes);
++			unit.bind_forward(nothing);
++		}
++		unit.note_store(index);
++	}
++
++	SiteRecord site;
++	site.resume_word = resume;
++	site.instruction = word;
++	site.index = static_cast<std::uint8_t>(index);
++	site.helper = Helper::exclusive;
++	site.write = !load;
++	site.sp_base = sp_base;
++	site.span = static_cast<std::uint16_t>(bytes);
++	site.align = static_cast<std::uint8_t>(sp_base ? 1U : bytes);
++	unit.add_site(miss, sp_branch, site, align_branch);
++}
++
+ std::optional<ExclusiveRun> decode_exclusive_run(
+ 	std::span<const std::uint32_t> words, bool tracked) noexcept
+ {
+@@ -291,6 +447,11 @@ std::optional<ExclusiveRun> decode_exclusive_run(
+ 			if (target >= 0 &&
+ 			    target <= static_cast<std::int64_t>(store_index))
+ 				return std::nullopt;
++			/* Leaving a fused run costs two dispatches, and a lock that
++			 * is taken leaves it at every try. On the recorded value it
++			 * costs nothing. */
++			if (runs_on_the_value(load))
++				return std::nullopt;
+ 			run.side_exits = true;
+ 		}
+ 		if (operands.reads_rd)
+diff --git a/darwin/cpu/arm64/jit/v2/v2_exclusive.hpp b/darwin/cpu/arm64/jit/v2/v2_exclusive.hpp
+index 66f10f7..a90513f 100644
+--- a/darwin/cpu/arm64/jit/v2/v2_exclusive.hpp
++++ b/darwin/cpu/arm64/jit/v2/v2_exclusive.hpp
+@@ -78,6 +78,23 @@ struct ExclusiveRun final {
+  */
+ [[nodiscard]] bool is_deferred_exclusive(std::uint32_t word) noexcept;
+ 
++/*
++ * Whether `word`, a word is_deferred_exclusive() accepted, runs in its unit:
++ * every load-exclusive, and STXR and STLXR. The load is the host's, and records
++ * in CpuState the host address (exclusive_key) and what it read. The store
++ * clears that record and is one compare-and-swap of the recorded value, if the
++ * address is the recorded one. exclusive_size stays zero: no reservation is
++ * held, so no other vCPU waits and none has its stores tracked. The gadget
++ * engine completes a store in the same way when the host's monitor was lost
++ * (gadgets/engine/exclusive.inc); like it, this does not see that the recorded
++ * value was written again in between.
++ */
++[[nodiscard]] bool runs_on_the_value(std::uint32_t word) noexcept;
++
++/* Lowers `word`, a word runs_on_the_value() accepted, as instruction `index`. */
++void lower_exclusive_on_the_value(UnitBuilder &unit, std::uint32_t word,
++				  std::uint32_t index) noexcept;
++
+ /* Whether `word` is a load-exclusive that may begin a fused run (LDXR, LDAXR,
+  * LDXP, LDAXP): it is the first word of a unit, where decode_exclusive_run()
+  * finds the run, and never one that follows other words. */
+diff --git a/darwin/cpu/arm64/jit/v2/v2_plan.hpp b/darwin/cpu/arm64/jit/v2/v2_plan.hpp
+index 9f63344..4a83784 100644
+--- a/darwin/cpu/arm64/jit/v2/v2_plan.hpp
++++ b/darwin/cpu/arm64/jit/v2/v2_plan.hpp
+@@ -67,9 +67,11 @@ enum class Kind : std::uint8_t {
+ 	/* A FEAT_MOPS prologue or epilogue: the unit's last word, or the first of
+ 	 * the three words of a sequence that ends it. */
+ 	mops_end,
+-	/* An exclusive that no run fuses, or a CASP: the unit's last word
+-	 * (v2_exclusive.hpp). */
++	/* An exclusive that no run fuses and that runs on the recorded value. */
+ 	exclusive,
++	/* A CASP, or an exclusive that is neither: the unit's last word
++	 * (v2_exclusive.hpp). */
++	exclusive_end,
+ 	/* A word v2 does not lower, or one that a sequence's first word covers. */
+ 	unlowered,
+ };
+diff --git a/darwin/cpu/arm64/jit/v2/v2_system.cpp b/darwin/cpu/arm64/jit/v2/v2_system.cpp
+index 9a1404f..b172f69 100644
+--- a/darwin/cpu/arm64/jit/v2/v2_system.cpp
++++ b/darwin/cpu/arm64/jit/v2/v2_system.cpp
+@@ -34,22 +34,10 @@ constexpr unsigned daif_offset = offsetof(CpuState, pstate_daif);
+ constexpr unsigned daif_access_offset = offsetof(CpuState, pstate_daif_access);
+ static_assert(dit_offset < 4096U && daif_offset < 4096U &&
+ 	      daif_access_offset < 4096U);
+-constexpr unsigned exclusive_address_offset = offsetof(CpuState, exclusive_address);
+ constexpr unsigned exclusive_key_offset = offsetof(CpuState, exclusive_key);
+-constexpr unsigned exclusive_value_offset = offsetof(CpuState, exclusive_value);
+-constexpr unsigned exclusive_value2_offset = offsetof(CpuState, exclusive_value2);
+-constexpr unsigned exclusive_version_offset = offsetof(CpuState, exclusive_version);
+ constexpr unsigned exclusive_size_offset = offsetof(CpuState, exclusive_size);
+ constexpr unsigned reservation_cleared = reservation_cleared_offset;
+-static_assert(exclusive_address_offset % 8U == 0U &&
+-	      exclusive_address_offset < 8U * 4096U &&
+-	      exclusive_key_offset % 8U == 0U && exclusive_key_offset < 8U * 4096U &&
+-	      exclusive_value_offset % 8U == 0U &&
+-	      exclusive_value_offset < 8U * 4096U &&
+-	      exclusive_value2_offset % 8U == 0U &&
+-	      exclusive_value2_offset < 8U * 4096U &&
+-	      exclusive_version_offset % 8U == 0U &&
+-	      exclusive_version_offset < 8U * 4096U);
++static_assert(exclusive_key_offset % 8U == 0U && exclusive_key_offset < 8U * 4096U);
+ static_assert(exclusive_size_offset < 4096U && reservation_cleared < 4096U);
+ constexpr unsigned code_sequence_offset = offsetof(CpuState, code_sequence);
+ constexpr unsigned code_sequence_seen_offset =
+@@ -63,9 +51,8 @@ static_assert(code_sequence_seen_offset % 8U == 0U &&
+ 	      code_sequence_seen_offset < 8U * 4096U);
+ static_assert(UML_V2_SLOT_CPU % 8 == 0);
+ 
+-/* CLREX #imm: the host's CLREX #15 is what a unit runs. */
++/* CLREX #imm. */
+ constexpr std::uint32_t clrex_base = 0xd503'305fU;
+-constexpr std::uint32_t clrex_host = 0xd503'3f5fU;
+ constexpr std::uint32_t isb_base = 0xd503'30dfU;
+ constexpr std::uint32_t dmb_base = 0xd503'30bfU;
+ constexpr std::uint32_t dsb_base = 0xd503'309fU;
+@@ -532,20 +519,12 @@ void lower_system(UnitBuilder &unit, std::uint32_t word, const SystemForm &form,
+ 		unit.exit(ExitKind::illegal, index);
+ 		return;
+ 	case Kind::clear_exclusive:
+-		/* The host's monitor, and the software monitor with every field an
+-		 * exclusive load fills. The unit leaves unlinked: the dispatcher ends the vCPU's reservation
+-		 * before the code after the CLREX runs. */
+-		unit.emit(clrex_host);
++		/* What the last exclusive load recorded. Were a reservation held
++		 * (jit_publication.hpp), the end of the dispatch would end it. */
+ 		load_cpu(unit);
+-		unit.load_constant(t1, ~std::uint64_t{0});
+-		unit.emit(encode::store_x(t1, t0, exclusive_address_offset));
+-		for (const unsigned offset :
+-		     {exclusive_key_offset, exclusive_value_offset,
+-		      exclusive_value2_offset, exclusive_version_offset})
+-			unit.emit(encode::store_x(31, t0, offset));
++		unit.emit(encode::store_x(31, t0, exclusive_key_offset));
+ 		unit.emit(store_byte(31, t0, exclusive_size_offset));
+ 		unit.emit(store_byte(31, t0, reservation_cleared));
+-		unit.exit(ExitKind::semantic, index);
+ 		return;
+ 	case Kind::tpidr2_read:
+ 		if (rt != host_zero) {
+diff --git a/darwin/cpu/arm64/jit/v2/v2_system.hpp b/darwin/cpu/arm64/jit/v2/v2_system.hpp
+index 022e412..e9f360b 100644
+--- a/darwin/cpu/arm64/jit/v2/v2_system.hpp
++++ b/darwin/cpu/arm64/jit/v2/v2_system.hpp
+@@ -93,12 +93,12 @@ struct SystemForm final {
+ 	std::uint8_t rt{};
+ 	std::uint64_t value{};
+ 	/* Whether the word ends its unit: a write of the guest's FPCR, SVC, BRK,
+-	 * IC IVAU, CLREX and UDF. */
++	 * IC IVAU and UDF. */
+ 	[[nodiscard]] bool ends_unit() const noexcept
+ 	{
+ 		return kind == Kind::fpcr_write || kind == Kind::supervisor_call ||
+ 		       kind == Kind::breakpoint || kind == Kind::code_synchronize ||
+-		       kind == Kind::clear_exclusive || kind == Kind::undefined ||
++		       kind == Kind::undefined ||
+ 		       kind == Kind::svcr_write;
+ 	}
+ };

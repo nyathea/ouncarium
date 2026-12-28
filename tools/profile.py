@@ -5,7 +5,7 @@ What the guest CPUs did, of the main threads with that name or of all. FROM and 
 seconds since Android was up. Columns: share, and milliseconds of one CPU."""
 import collections, struct, sys
 KINDS = ("Linux", "engine", "ahead of time", "translated", "interpreting", "building", "translating",
-         "links", "finding", "binding", "refilling", "mapping")
+         "links", "finding", "binding", "refilling", "mapping", "dispatching", "atomics")
 data = open(sys.argv[1], "rb").read()
 magic, size, count, rounds, took = struct.unpack_from("<8s4Q", data)
 assert magic == b"OUNCPRO3" and size == 32

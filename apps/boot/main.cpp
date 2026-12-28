@@ -19,6 +19,7 @@
 #include "host/port/code_publisher.hpp"
 #include "host/horizon/code_address.hpp"
 #include "host/horizon/jit_status.hpp"
+#include "host/port/marks.hpp"
 #include "host/port/tiering.hpp"
 #include "host/horizon/kernel_console.hpp"
 #include "host/horizon/memory_object.hpp"
@@ -39,6 +40,7 @@
 #include "uml_ounce_host.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -1297,6 +1299,16 @@ void run(const Choice &chosen)
 	bool told_android_up = false;
 	Speed speed;
 	u64 least_free = heapGetFreeSize();
+	{
+		const auto cost = Speed::overhead();
+		char text[200];
+		std::snprintf(text, sizeof(text), "cycles: read %.1f, checked %.1f; alone %.1f, checked "
+			"%.1f; call and return %.1f, through the table %.1f\n", cost.read,
+			cost.checked_read, cost.read_alone, cost.checked_read_alone, cost.call,
+			cost.table_call);
+		log_file.add(text);
+	}
+	std::array<std::uint64_t, static_cast<unsigned>(ouncarium::Count::count)> told_counts{};
 	const auto tell_speed = [&] {
 		const auto now = speed.measure();
 		const auto use = ouncarium::engine_use();
@@ -1317,6 +1329,21 @@ void run(const Choice &chosen)
 		log_file.add(std::string{heap} + '\n');
 		if (fast_clocks)
 			log_file.add("clocks: " + clocks.describe() + "\n");
+		using ouncarium::Count;
+		std::array<std::uint64_t, static_cast<unsigned>(Count::count)> counts{};
+		for (unsigned what = 0; what < counts.size(); ++what)
+			counts[what] = ouncarium::counted(static_cast<Count>(what));
+		const auto since = [&](Count what) {
+			const auto index = static_cast<unsigned>(what);
+			return counts[index] - told_counts[index];
+		};
+		std::snprintf(text, sizeof(text), "engine: %" PRIu64 " K dispatches, %" PRIu64
+			" K slow atomics; %" PRIu64 " changes of program kept their addresses, %"
+			PRIu64 " did not; code thrown away %" PRIu64 " times\n",
+			since(Count::dispatches) / 1000, since(Count::atomics) / 1000,
+			since(Count::tables_kept), since(Count::tables_new), since(Count::thrown_away));
+		log_file.add(text);
+		told_counts = counts;
 	};
 	std::uint64_t told_bytes = 0;
 	const auto tell_network = [&] {
@@ -1347,6 +1374,8 @@ void run(const Choice &chosen)
 	std::uint64_t pictures = 0;
 	u64 counted = start;
 	Use use;
+	GpuLoad gpu_load;
+	bool told_gpu_failure = false;
 	std::string vulkan_use, lent;
 	std::optional<TouchReader> touches;
 	if (touchscreen != nullptr)
@@ -1387,8 +1416,22 @@ void run(const Choice &chosen)
 			if (touches)
 				touches->set_covered(shows_log);
 			const u64 now = armGetSystemTick();
+			if (round % 16 == 0)
+				gpu_load.sample();
 			if (now - counted >= 10 * armGetSystemTickFreq()) {
 				const auto count = renderer->pictures();
+				if (const auto load = gpu_load.take(); load && count != pictures) {
+					char text[60];
+					std::snprintf(text, sizeof(text), "GPU: %.0f%% busy, %.0f%% at the most\n",
+						load->average, load->most);
+					log_file.add(text);
+				}
+				if (gpu_load.failure() != 0 && !std::exchange(told_gpu_failure, true)) {
+					char text[60];
+					std::snprintf(text, sizeof(text), "GPU: its load cannot be read (0x%x)\n",
+						gpu_load.failure());
+					log_file.add(text);
+				}
 				if (count != pictures)
 					log_file.add("pictures: " + std::to_string(count) + ", " +
 						std::to_string((count - pictures) / 10) +
@@ -1446,6 +1489,7 @@ void run(const Choice &chosen)
 			profile.start(guest_cpus);
 		}
 	}
+	gpu_load.close();
 	touches.reset();
 	programs.reset();
 	const State how = state.load(std::memory_order_acquire);

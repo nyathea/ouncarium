@@ -50,6 +50,15 @@ There are three ways to run guest code, and `host/port/tiered_engine.cpp` choose
    for it. The interpreter goes on until the code can run.
 3. **Code made ahead of time**, `aot.bin`, has Android's libraries. Nearly all instructions of a start run there.
 
+- **Exclusive loads and stores** (`LDXR`, `STXR`) work on the value: the load keeps the address and what it read, the store is
+  one compare-and-swap (patch 0011). Upstream's JIT stops all other CPUs for each pair that does not fit into one unit, which
+  took up to 30 µs with six busy threads.
+- **Address tables.** Each guest CPU keeps the tables of the four programs that ran last, 512 KiB each, and the interpreter, the
+  JIT and the code made ahead of time share them (patch 0012). A kept table catches up with what has changed in its program's
+  memory when that program runs again.
+- A link between two pieces of translated code is visible only after a few milliseconds. Until then it counts as made (patch
+  0004), or a hot loop fills the table of links and the JIT throws all its code away.
+
 ### Code made ahead of time
 
 Kernarium rewrites Android's libraries into code that the engine can jump to: each memory access goes through the
@@ -220,7 +229,9 @@ the CPU time of its main thread: 44 to 65% in the code made ahead of time, 8 to 
 preparing and interpreting code that is not in `aot.bin`. It is the speed of one core, spread over a thousand functions with less than 4% each. The GPU and more cores do not help there.
 
 `cpu-profile.bin` beside the log has what each CPU did, 500 times a second from "Android is up" on. `tools/profile.py` shows
-it. `tools/symbolize.py` names the places in kaiHEN's crash reports.
+it. The log has the GPU's load, and each 30 s how often the engine had to choose the next code, did an atomic instruction the slow
+way, found a program's address table still there, and threw translated code away. `cycles:` at its start is what a checked
+read and a return through the table of branches cost on this CPU. `tools/symbolize.py` names the places in kaiHEN's crash reports.
 
 These were tried and are not worth another try without a new idea:
 

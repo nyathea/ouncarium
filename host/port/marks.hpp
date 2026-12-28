@@ -21,14 +21,45 @@ enum class Doing : std::uint8_t {
 	binding,      /* which such code a page of a program is */
 	refilling,    /* an address that code made ahead of time did not have at hand */
 	mapping,      /* the kernel's changes to what is mapped */
+	dispatching,  /* from one piece of the JIT's code to the next */
+	atomics,      /* the atomic instructions that the JIT's code does not do itself */
+	count,
+};
+
+/* How often something came up, for the log. */
+enum class Count : std::uint8_t {
+	dispatches,  /* of the engine, to any code */
+	atomics,     /* as Doing::atomics */
+	tables_kept, /* changes to another program whose table of addresses was still there */
+	tables_new,  /* and to one that has to fill it again */
+	thrown_away, /* all of the JIT's code on one CPU, for want of room */
 	count,
 };
 
 struct alignas(64) Mark final {
 	std::atomic<Doing> doing{};
+	/* Only the CPU's own thread writes them. */
+	std::atomic<std::uint64_t> counts[static_cast<unsigned>(Count::count)]{};
 };
 inline constinit Mark marks[8]{};
 inline constinit thread_local Mark *own_mark = nullptr;
+
+inline void count(Count what) noexcept
+{
+	if (own_mark == nullptr)
+		return;
+	auto &counter = own_mark->counts[static_cast<unsigned>(what)];
+	counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+
+/* On all CPUs together. */
+[[nodiscard]] inline std::uint64_t counted(Count what) noexcept
+{
+	std::uint64_t sum = 0;
+	for (const auto &mark : marks)
+		sum += mark.counts[static_cast<unsigned>(what)].load(std::memory_order_relaxed);
+	return sum;
+}
 
 class Now final {
 public:

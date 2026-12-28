@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 /* How fast the console is at the moment. Its clocks depend on the game, on the
@@ -22,6 +23,14 @@ public:
 	/* For one read from anywhere in this memory, which stays as it is. Small pages
 	 * make it slower. Takes a few milliseconds. */
 	[[nodiscard]] static double read_nanoseconds(const void *memory, std::size_t bytes);
+	/* What the converted code (tools/aot) pays for itself, in cycles, where all is in
+	 * the nearest cache: a read and a read with its check, one waiting for the other
+	 * and by itself, and a call with its return, as the CPU has it and through the
+	 * table of branches. Takes about a millisecond. */
+	struct Overhead final {
+		double read, checked_read, read_alone, checked_read_alone, call, table_call;
+	};
+	[[nodiscard]] static Overhead overhead();
 
 private:
 	struct alignas(64) Line final {
@@ -30,4 +39,30 @@ private:
 	/* One way round through all lines, in no order that a CPU foresees. */
 	std::vector<Line> lines_;
 	std::uint32_t at_{};
+};
+
+/* How busy the GPU is, as its own driver tells. */
+class GpuLoad final {
+public:
+	GpuLoad() = default;
+	~GpuLoad() { close(); }
+	GpuLoad(const GpuLoad &) = delete;
+	GpuLoad &operator=(const GpuLoad &) = delete;
+
+	/* Only while the graphics driver is open. */
+	void sample();
+	void close();
+	/* The average and the most since the last call, in percent. */
+	struct Taken final {
+		double average, most;
+	};
+	[[nodiscard]] std::optional<Taken> take();
+	/* Why there is none, or 0. */
+	[[nodiscard]] std::uint32_t failure() const { return failure_; }
+
+private:
+	std::uint32_t file_{}, failure_{};
+	bool open_{};
+	std::uint64_t sum_{};
+	std::uint32_t most_{}, samples_{};
 };

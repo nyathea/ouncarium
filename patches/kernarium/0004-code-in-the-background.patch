@@ -197,3 +197,21 @@ index bf6eade23..0dbde89a4 100644
        if (placement.block != nullptr) {
          event = enter_v2_unit(cpu, *placement.block, generation, code_changes, one_block,
                                false, executed);
+diff --git a/darwin/cpu/arm64/jit/v2/v2_patch_table.cpp b/darwin/cpu/arm64/jit/v2/v2_patch_table.cpp
+index 3d45332..a4cadc4 100644
+--- a/darwin/cpu/arm64/jit/v2/v2_patch_table.cpp
++++ b/darwin/cpu/arm64/jit/v2/v2_patch_table.cpp
+@@ -259,6 +259,13 @@ LinkOutcome PatchTable::link(const WordWriter &writer, UnitId source,
+ 	if (distance <= -branch_reach || distance >= branch_reach ||
+ 	    (distance & 3) != 0)
+ 		return LinkOutcome::out_of_reach;
++	/* ouncarium: a link that was made is seen here only once it has been
++	 * published (host/port/code_publisher.hpp), and until then its unit leaves
++	 * by it at every pass. An edge for each of them would fill the table, and
++	 * a full table costs all of the executor's code. */
++	for (auto id = from.out_head; id != 0; id = edge_at(id).out_next)
++		if (edge_at(id).site == offset)
++			return LinkOutcome::linked;
+ 	/* The edge is reserved before the word is written. */
+ 	const auto id = allocate_edge();
+ 	if (id == 0)

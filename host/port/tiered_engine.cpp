@@ -157,6 +157,11 @@ public:
 		return result;
 	}
 
+	[[nodiscard]] ::uml::memory::Tlb &table_for(unsigned long generation)
+	{
+		return gadgets_.table_for(generation);
+	}
+
 	[[nodiscard]] bool begin_execution(unsigned long generation,
 		std::uint64_t pc)
 	{
@@ -188,6 +193,7 @@ public:
 		std::size_t &executed)
 	{
 		executed = 0;
+		ouncarium::count(ouncarium::Count::dispatches);
 		const auto code = busy_.find(cpu.pc, generation);
 		const bool compiled = wants_jit(code);
 		if (compiled == compiled_) {
@@ -209,6 +215,7 @@ public:
 					JitExecutor::NewCode::leaves);
 		auto event = EngineEvent::continued;
 		if (compiled_) {
+			const ouncarium::Now now{ouncarium::Doing::dispatching};
 			event = jit_->run_block(cpu, memory, generation, executed);
 		} else if (!single_step_ && ouncarium::ahead_code_ready()) {
 			const auto entries = aot::entries_on_this_thread;
@@ -311,8 +318,10 @@ private:
 			preferred_slot_ = borrowed_->slot();
 			jit_ = &borrowed_->executor();
 		}
-		if (compiled)
+		if (compiled) {
 			jit_->set_single_step(single_step_);
+			jit_->use_table(gadgets_.table_for(generation));
+		}
 		compiled_ = compiled;
 		open_ = compiled ? jit_->begin_execution(generation, pc) :
 			gadgets_.begin_execution(generation, pc);
@@ -415,12 +424,15 @@ public:
 		try {
 			if (!tiers_.is_long_aarch32(request))
 				return tiers_.interpret_aarch32(request);
-			if (session_ == 0)
+			if (session_ == 0) {
+				standalone_->use_table(tiers_.table_for(request.generation));
 				return jit::a32::run_a32_loop(*standalone_, request);
+			}
 			auto borrowed = borrow_jit_executor(session_, preferred_slot_);
 			if (!borrowed)
 				return {.reason = ExitReason::fatal};
 			preferred_slot_ = borrowed.slot();
+			borrowed.executor().use_table(tiers_.table_for(request.generation));
 			return jit::a32::run_a32_loop(borrowed.executor(), request);
 		} catch (const std::exception &error) {
 			say_failure(error.what());
