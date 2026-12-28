@@ -23,4 +23,10 @@ public:
 	Borrowing &operator=(const Borrowing &) = delete;
 };
 
+/* For the pictures and buffers of Android's own drawing. Call it before the driver is asked for
+ * something of `bytes`, or of unknown size with 0, and as lending::prepare() without a lock. When
+ * the heap has little left, or no block that large, Linux lends one. From then on the driver's
+ * large blocks are borrowed ones, until the heap has room again. */
+void find_room(std::size_t bytes) noexcept;
+
 } // namespace ouncarium::venus

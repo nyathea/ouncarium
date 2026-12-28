@@ -840,8 +840,11 @@ void Context::set_framebuffer(Words words)
 		complain("a framebuffer with %u colours", count);
 		return;
 	}
+	target_is_missing_ = false;
 	const auto surface = [this](std::uint32_t handle) -> std::shared_ptr<Surface> {
 		const auto *const object = find(VIRGL_OBJECT_SURFACE, handle);
+		if (handle != 0 && (object == nullptr || object->surface == nullptr))
+			target_is_missing_ = true;
 		return object == nullptr ? nullptr : object->surface;
 	};
 	/* The driver still has the old ones. */
@@ -852,6 +855,8 @@ void Context::set_framebuffer(Words words)
 	for (unsigned index = 0; index < count; ++index)
 		colors_[index] = surface(words[VIRGL_SET_FRAMEBUFFER_STATE_CBUF_HANDLE(index)]);
 	depth_ = surface(words[VIRGL_SET_FRAMEBUFFER_STATE_NR_ZSURF_HANDLE]);
+	if (target_is_missing_)
+		complain("nothing is drawn into a picture that is not there");
 	/* With the smallest size that is right until the guest's comes. */
 	unsigned width = ~0U, height = ~0U;
 	const auto fit = [&](const std::shared_ptr<Surface> &attached) {
@@ -1175,7 +1180,7 @@ void Context::clear(Words words)
 			buffers &= ~(static_cast<unsigned>(PIPE_CLEAR_COLOR0) << index);
 	if (depth_ != nullptr)
 		buffers |= words[VIRGL_OBJ_CLEAR_BUFFERS] & PIPE_CLEAR_DEPTHSTENCIL;
-	if (buffers == 0)
+	if (buffers == 0 || target_is_missing_)
 		return;
 	pipe_color_union color{};
 	for (unsigned index = 0; index < 4; ++index)
@@ -1224,6 +1229,9 @@ void Context::draw(Words words)
 		complain("a drawing of kind %u with %zu words", mode, words.size() - 1);
 		return;
 	}
+	/* The GPU itself can stop over one of these, and then nothing is drawn any more. */
+	if (target_is_missing_)
+		return;
 	/* Without these, drivers crash instead of drawing nothing. */
 	if (shaders_[VIRGL_SHADER_VERTEX] == nullptr || shaders_[VIRGL_SHADER_FRAGMENT] == nullptr ||
 	    rasterizer_ == nullptr || blend_ == nullptr || depth_stencil_ == nullptr ||

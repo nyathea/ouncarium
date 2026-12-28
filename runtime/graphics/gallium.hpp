@@ -222,6 +222,8 @@ private:
 	std::array<std::shared_ptr<Surface>, PIPE_MAX_COLOR_BUFS> colors_;
 	unsigned color_count_{};
 	std::shared_ptr<Surface> depth_;
+	/* The guest draws into a picture that could not be made. */
+	bool target_is_missing_{};
 	std::array<Target, PIPE_MAX_SO_BUFFERS> targets_;
 	std::shared_ptr<Query> condition_;
 	unsigned index_size_{};

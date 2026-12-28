@@ -141,6 +141,9 @@ holds only pages that can move. `runtime/kernel/lending.cpp` asks for blocks of 
 more, and gives them back later. `tools/build-mesa.sh` renames the driver's `malloc` for that
 (`runtime/venus/borrow_horizon.cpp`). The GPU uses that memory as fast as its own. Wild Life borrowed 824 MiB.
 
+Android's ordinary windows borrow too, but only when the heap has less than 256 MiB left or no block that is large enough
+(`find_room()`). A window of 1920x1080 needs 8.4 MiB in one piece. Without that, apps ended because they got no picture.
+
 The driver's first block of 64 MiB holds all small memory that the CPU sees, and each submission needs some KiB of it. When
 programs filled it, Vulkan said "device lost". `room_horizon.cpp` keeps its last 1 MiB for submissions.
 

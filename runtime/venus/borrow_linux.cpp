@@ -14,5 +14,6 @@ bool can_borrow_visible() noexcept
 }
 Borrowing::Borrowing() noexcept = default;
 Borrowing::~Borrowing() = default;
+void find_room(std::size_t) noexcept {}
 
 } // namespace ouncarium::venus

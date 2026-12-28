@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "runtime/graphics/composer.hpp"
 #include "runtime/graphics/planes.hpp"
+#include "runtime/venus/borrow.hpp"
 #include "runtime/venus/borrow_check.hpp"
 #include "runtime/venus/door.hpp"
 #include "runtime/venus/receiver.hpp"
@@ -231,8 +232,23 @@ bool Virgl::destroy_context(std::uint32_t context)
 	return true;
 }
 
+/* About what the driver will ask for, so that it is there. */
+std::size_t bytes_of(const Shape &shape)
+{
+	if (shape.target == PIPE_BUFFER)
+		return shape.width;
+	std::size_t bytes = std::size_t{std::min(shape.width, 16384U)} * std::clamp(shape.height, 1U, 16384U) *
+		util_format_get_blocksize(format_of(shape.format)) /
+		(util_format_get_blockwidth(format_of(shape.format)) *
+			util_format_get_blockheight(format_of(shape.format)));
+	bytes *= std::clamp(std::max(shape.depth, shape.layers), 1U, 2048U);
+	bytes *= std::clamp(shape.samples, 1U, 8U);
+	return shape.last_level == 0 ? bytes : bytes + bytes / 3;
+}
+
 bool Virgl::create_resource(std::uint32_t resource, const Shape &shape)
 {
+	venus::find_room(bytes_of(shape));
 	const std::lock_guard lock{mutex_};
 	const auto [place, added] = resources_.try_emplace(resource);
 	if (!added)
@@ -387,6 +403,8 @@ bool Virgl::set_backing(std::uint32_t resource, Backing backing)
 
 bool Virgl::submit(std::uint32_t context, std::span<const std::uint32_t> words)
 {
+	/* The driver takes memory for its own needs too. */
+	venus::find_room(0);
 	const std::lock_guard lock{mutex_};
 	const auto found = clients_.find(context);
 	if (found == clients_.end())

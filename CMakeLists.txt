@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 cmake_minimum_required(VERSION 3.25)
-project(ouncarium VERSION 0.55.0 LANGUAGES C CXX ASM)
+project(ouncarium LANGUAGES C CXX ASM)
+
+# The day of the build: 20261228.0 for a release, 20261228-test1 before it.
+set(OUNCARIUM_VERSION 20261228-test1)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -421,7 +424,7 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
         apps/boot/unpack.cpp
     )
     target_link_libraries(boot PUBLIC kernel_runtime terminal)
-    set_property(SOURCE apps/boot/main.cpp APPEND PROPERTY COMPILE_DEFINITIONS "OUNCARIUM_VERSION=\"${PROJECT_VERSION_MINOR}\"")
+    set_property(SOURCE apps/boot/main.cpp APPEND PROPERTY COMPILE_DEFINITIONS "OUNCARIUM_VERSION=\"${OUNCARIUM_VERSION}\"")
 
     set(_libraries xz graphics venus video kernel_runtime terminal engine_jit engine_cpu engine_memory engine_host)
     list(TRANSFORM _libraries REPLACE "(.+)" "$<TARGET_FILE:\\1>" OUTPUT_VARIABLE _library_files)
@@ -435,7 +438,7 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
             -L${DEVKITPRO}/portlibs/switch2/lib -L${DEVKITPRO}/portlibs/switch/lib -L${LIBOUNCE}/lib
             -lcurl -lz -lkaihen -lnx -o ${PROGRAM}.elf
         COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tools/check_svc.py ${PROGRAM}.elf
-        COMMAND ${DEVKITPRO}/tools/bin/nacptool --create "Ouncarium" "Ouncarium" ${PROJECT_VERSION} ${PROGRAM}.nacp
+        COMMAND ${DEVKITPRO}/tools/bin/nacptool --create "Ouncarium" "Ouncarium" ${OUNCARIUM_VERSION} ${PROGRAM}.nacp
         COMMAND
             ${DEVKITPRO}/tools/bin/elf2nro ${PROGRAM}.elf ${PROGRAM}.nro --icon=${PROJECT_SOURCE_DIR}/apps/boot/icon.jpg
             --nacp=${PROGRAM}.nacp --romfsdir=${_files}

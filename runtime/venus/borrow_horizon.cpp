@@ -4,6 +4,7 @@
 #include "runtime/kernel/lending.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -20,6 +21,15 @@ constexpr std::size_t large = std::size_t{4} << 20;
 constexpr std::size_t alignment = std::size_t{64} << 10;
 
 thread_local bool borrowing;
+
+/* Below this much heap, large blocks come from Linux. The rest is for what cannot be borrowed:
+ * the video decoder, the engine, and everything small. */
+constexpr std::size_t little = std::size_t{256} << 20, enough = little + (std::size_t{64} << 20);
+/* The driver puts what is smaller than half of this in blocks of this size, and a larger picture
+ * in one of its own. */
+constexpr std::size_t usual_block = std::size_t{16} << 20;
+/* find_room() found none in the heap, and Linux had some. */
+std::atomic<bool> heap_is_short;
 
 /* Memory for which the kernel did not turn the CPU's cache off. That is right for memory which
  * only the GPU sees, once nothing of it is in the cache. */
@@ -73,6 +83,46 @@ bool can_borrow_visible() noexcept
 	return can;
 }
 
+void find_room(std::size_t bytes) noexcept
+{
+	/* With what the GPU's order of pixels adds to a picture. */
+	const std::size_t block = std::max(usual_block, bytes + bytes / 4);
+	const bool was_short = heap_is_short.load(std::memory_order_relaxed);
+	/* The question goes through every free piece, so not before each drawing. */
+	static std::atomic<u64> asked;
+	const u64 now = armGetSystemTick();
+	if (bytes < large && now - asked.load(std::memory_order_relaxed) < armGetSystemTickFreq() / 10) {
+		if (was_short)
+			(void)lending::prepare(block, true);
+		return;
+	}
+	asked.store(now, std::memory_order_relaxed);
+	const std::size_t free = heapGetFreeSize();
+	bool has_block = true;
+	if (free >= (was_short ? enough : little)) {
+		/* It can be free in small pieces only. */
+		if (bytes >= large || was_short) {
+			void *const piece = std::malloc(block + alignment);
+			has_block = piece != nullptr;
+			std::free(piece);
+		}
+		if (has_block) {
+			if (was_short) {
+				heap_is_short.store(false, std::memory_order_relaxed);
+				lending::return_all();
+			}
+			return;
+		}
+	}
+	if (!can_borrow_visible() || !lending::prepare(block, true))
+		return;
+	heap_is_short.store(true, std::memory_order_relaxed);
+	static std::atomic<unsigned> said;
+	if (!was_short && said.fetch_add(1, std::memory_order_relaxed) < 8)
+		(void)std::fprintf(stderr, "lending: the heap has %zu MiB left%s; large pictures come from "
+			"Linux's RAM now\n", free >> 20, has_block ? "" : ", but no large block");
+}
+
 Borrowing::Borrowing() noexcept
 {
 	borrowing = true;
@@ -91,7 +141,8 @@ extern "C" {
 void *ouncarium_gpu_malloc(std::size_t size)
 {
 	using namespace ouncarium;
-	if (venus::borrowing && size >= venus::large + venus::alignment)
+	const bool is_short = venus::heap_is_short.load(std::memory_order_relaxed);
+	if ((venus::borrowing || is_short) && size >= venus::large + venus::alignment)
 		if (void *const memory = lending::take(size - venus::alignment); memory != nullptr)
 			return memory;
 	return std::malloc(size);

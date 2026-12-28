@@ -1317,7 +1317,7 @@ void run(const Choice &chosen)
 	std::uint64_t pictures = 0;
 	u64 counted = start;
 	Use use;
-	std::string vulkan_use;
+	std::string vulkan_use, lent;
 	std::optional<TouchReader> touches;
 	if (touchscreen != nullptr)
 		touches.emplace(*touchscreen, display.touch_range());
@@ -1372,6 +1372,10 @@ void run(const Choice &chosen)
 						log_file.add(text + "\n");
 						vulkan_use = std::move(text);
 					}
+				if (auto text = ouncarium::lending::describe(); text != lent) {
+					log_file.add(text + "\n");
+					lent = std::move(text);
+				}
 				if (sound_card != nullptr)
 					if (const auto heard = sound_card->take_use(); heard.pieces != 0 || heard.gaps != 0)
 						log_file.add("sound: " + std::to_string(heard.pieces / 100) + "." +

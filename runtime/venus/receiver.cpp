@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "runtime/venus/receiver.hpp"
 
-#include "runtime/kernel/lending.hpp"
 #include "runtime/venus/door.hpp"
 #include "runtime/venus/include/port.h"
 
@@ -212,14 +211,13 @@ public:
 			return {};
 		const auto memory = figures();
 		char text[200];
-		std::string lent = lending::describe();
 		(void)std::snprintf(text, sizeof(text),
 			"Vulkan: %u devices (%u ever), %llu MiB for them, %zu MiB of messages, %llu shared "
 			"pictures, %llu refusals", door.devices, door.devices_ever,
 			static_cast<unsigned long long>(door.memory >> 20), memory.bytes >> 20,
 			static_cast<unsigned long long>(door.shared_images),
 			static_cast<unsigned long long>(door.refused));
-		return lent.empty() ? std::string{text} : text + ("\n" + lent);
+		return text;
 	}
 
 private:
