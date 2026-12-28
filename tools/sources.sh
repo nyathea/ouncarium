@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Gets the sources of other projects, in build/, and puts our changes (patches/,
 # kernel/patches) on top:
-#   tools/sources.sh [kernarium] [mesa] [venus] [ffmpeg] [linux]     all without an argument
+#   tools/sources.sh [kernarium] [mesa] [venus] [libounce] [ffmpeg] [linux]     all without an argument
 # Each is a fixed version, and is checked. A source whose version and patches are still the
 # same stays as it is; else it is made anew, WITHOUT what was changed in it by hand.
 set -e
@@ -70,10 +70,17 @@ venus() {
 		$(series "$root/build/kernarium/tools/rootfs/vulkan/patches/venus-protocol")
 	checkout virglrenderer https://gitlab.freedesktop.org/virgl/virglrenderer.git \
 		e0a1caf3b147bb26dfe524dbb85ded1177e7e49e "$venus/virglrenderer" \
-		$(series "$root/build/kernarium/dependencies/patches/virglrenderer")
+		$(series "$root/build/kernarium/dependencies/patches/virglrenderer") \
+		"$root"/patches/virglrenderer/*.patch
 	unset IFS
 	checkout vulkan-headers https://github.com/KhronosGroup/Vulkan-Headers.git \
 		6802bb4733b63ed5efd3adb308a6c885ef180ea1 "$venus/vulkan-headers"
+}
+
+# Only for its malloc, which host/horizon/heap.c builds in another way.
+libounce() {
+	checkout libounce https://github.com/ouncebrew/libounce.git \
+		03af07a739a9a3b48704500cffcd6155692cc194 "$root/build/libounce"
 }
 
 ffmpeg() {
@@ -155,10 +162,10 @@ linux_commit() {
 	git -C "$tree/src" commit -q -m "$1"
 }
 
-[ $# -gt 0 ] || set -- kernarium mesa venus ffmpeg linux
+[ $# -gt 0 ] || set -- kernarium mesa venus libounce ffmpeg linux
 for source in "$@"; do
 	case $source in
-	kernarium | mesa | venus | ffmpeg | linux) "$source" ;;
-	*) fail "usage: $0 [kernarium] [mesa] [venus] [ffmpeg] [linux]" ;;
+	kernarium | mesa | venus | libounce | ffmpeg | linux) "$source" ;;
+	*) fail "usage: $0 [kernarium] [mesa] [venus] [libounce] [ffmpeg] [linux]" ;;
 	esac
 done

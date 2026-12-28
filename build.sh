@@ -100,7 +100,7 @@ part() {
 echo "== Sources"
 tools/sources.sh
 part mesa "Mesa" tools/build-mesa.sh horizon -- patches/mesa/*.patch tools/ouncevk-memory.py tools/glslang-preamble.py
-part venus "Venus" tools/build-venus.sh horizon -- $(find runtime/venus/include -type f | sort)
+part venus "Venus" tools/build-venus.sh horizon -- patches/virglrenderer/*.patch $(find runtime/venus/include -type f | sort)
 part ffmpeg "FFmpeg" tools/build-ffmpeg.sh -- patches/ffmpeg/*.patch
 part kernel "Linux" tools/build-kernel.sh -- $(find kernel -type f | sort)
 

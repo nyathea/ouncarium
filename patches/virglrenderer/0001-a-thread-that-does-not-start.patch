@@ -1,0 +1,62 @@
+A thread needs a stack, and there can be too little memory for it. Then the program that asked
+ends. Before, it waited for ever, and all ended when it was taken down: a thread that never
+started was waited for.
+
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -785,6 +785,7 @@
+    return true;
+ 
+ err_monitor_thrd_create:
++   ctx->ring_monitor.started = false;
+    cnd_destroy(&ctx->ring_monitor.cond);
+ err_cnd_init:
+    mtx_destroy(&ctx->ring_monitor.mutex);
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -679,10 +679,16 @@
+    assert(!ring->started);
+    vkr_ring_figures_claim(ring);
+    ring->started = true;
++   ring->has_thread = true;
+    ret = thrd_create(&ring->thread, vkr_ring_thread, ring);
+    if (ret != thrd_success) {
++      ring->has_thread = false;
+       ring->started = false;
+       vkr_ring_figures_release(ring);
++      /* Nobody would ever answer the client. */
++      vkr_log("no thread for a ring");
++      vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
++      vkr_context_on_ring_fatal(ring->dispatch.data);
+    }
+ }
+ 
+@@ -698,6 +704,9 @@
+ bool
+ vkr_ring_stop(struct vkr_ring *ring)
+ {
++   if (!ring->has_thread)
++      return true;
++
+    mtx_lock(&ring->mutex);
+    const bool own = thrd_equal(ring->thread, thrd_current());
+    mtx_unlock(&ring->mutex);
+@@ -706,6 +715,7 @@
+ 
+    vkr_ring_ask_stop(ring);
+    thrd_join(ring->thread, NULL);
++   ring->has_thread = false;
+ 
+    return true;
+ }
+--- a/src/venus/vkr_ring.h
++++ b/src/venus/vkr_ring.h
+@@ -159,6 +159,8 @@
+    bool prio_valid;
+    int prio;
+    atomic_bool started;
++   /* There is a thread to wait for. */
++   bool has_thread;
+    atomic_bool pending_notify;
+    atomic_bool monitor;
+    uint64_t virtqueue_seqno;

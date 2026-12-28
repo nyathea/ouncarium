@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.25)
 project(ouncarium LANGUAGES C CXX ASM)
 
 # The day of the build: 20261228.0 for a release, 20261228-test1 before it.
-set(OUNCARIUM_VERSION 20261228-test2)
+set(OUNCARIUM_VERSION 20261228-test3)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -426,6 +426,24 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
     target_link_libraries(boot PUBLIC kernel_runtime terminal)
     set_property(SOURCE apps/boot/main.cpp APPEND PROPERTY COMPILE_DEFINITIONS "OUNCARIUM_VERSION=\"${OUNCARIUM_VERSION}\"")
 
+    # GCC, as for the library: Clang's thread-local variables are not there yet when a thread
+    # first allocates.
+    set(_heap ${CMAKE_BINARY_DIR}/heap.o)
+    set(_nx ${PROJECT_SOURCE_DIR}/build/libounce/nx)
+    add_custom_command(
+        OUTPUT ${_heap}
+        COMMAND
+            ${DEVKITA64}/bin/aarch64-none-elf-gcc -mcpu=cortex-a78c+crypto -mtp=soft -fPIC -ftls-model=local-exec -O2
+            -DNDEBUG -D__SWITCH__ -D__SWITCH2__ -DLIBNX_NO_DEPRECATION -ffunction-sections -fdata-sections -Wall
+            -I${_nx} -I${_nx}/source -I${_nx}/include -I${_nx}/external/bsd/include
+            -I${_nx}/external/mimalloc/include -iquote ${_nx}/include/switch
+            -c ${PROJECT_SOURCE_DIR}/host/horizon/heap.c -o ${_heap}
+        COMMAND ${DEVKITA64}/bin/aarch64-none-elf-objcopy --wildcard --localize-symbol=mi_* --localize-symbol=_mi_*
+            --localize-symbol=__mi_* ${_heap}
+        DEPENDS host/horizon/heap.c ${_nx}/source/switch2/malloc/malloc.c
+        VERBATIM
+    )
+
     set(_libraries xz graphics venus video kernel_runtime terminal engine_jit engine_cpu engine_memory engine_host)
     list(TRANSFORM _libraries REPLACE "(.+)" "$<TARGET_FILE:\\1>" OUTPUT_VARIABLE _library_files)
     add_custom_command(
@@ -434,7 +452,7 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
             ${DEVKITA64}/bin/aarch64-none-elf-g++ -specs=${LIBOUNCE}/switch.specs
             -mcpu=cortex-a78c+crypto -mtp=soft -fPIE -Wl,-Map,${PROGRAM}.map
             -Wl,--wrap=pthread_create -Wl,--wrap=fcntl -Wl,--wrap=abort -Wl,--no-warn-rwx-segments
-            $<TARGET_OBJECTS:boot> -Wl,--start-group ${_library_files} ${_archives} -Wl,--end-group
+            $<TARGET_OBJECTS:boot> ${_heap} -Wl,--start-group ${_library_files} ${_archives} -Wl,--end-group
             -L${DEVKITPRO}/portlibs/switch2/lib -L${DEVKITPRO}/portlibs/switch/lib -L${LIBOUNCE}/lib
             -lcurl -lz -lkaihen -lnx -o ${PROGRAM}.elf
         COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tools/check_svc.py ${PROGRAM}.elf
@@ -442,7 +460,7 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
         COMMAND
             ${DEVKITPRO}/tools/bin/elf2nro ${PROGRAM}.elf ${PROGRAM}.nro --icon=${PROJECT_SOURCE_DIR}/apps/boot/icon.jpg
             --nacp=${PROGRAM}.nacp --romfsdir=${_files}
-        DEPENDS boot ${_libraries} ${_archives} $<TARGET_OBJECTS:boot> ${_files}/vmlinux apps/boot/icon.jpg tools/check_svc.py
+        DEPENDS boot ${_heap} ${_libraries} ${_archives} $<TARGET_OBJECTS:boot> ${_files}/vmlinux apps/boot/icon.jpg tools/check_svc.py
         COMMAND_EXPAND_LISTS
         VERBATIM
     )

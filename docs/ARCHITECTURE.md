@@ -151,7 +151,12 @@ which hold three such windows or one of the driver's blocks of 16 MiB, and the r
 So the engine, whose memory grows by 8 MiB at a time, takes smaller pieces when there is no such block (patch 0010).
 Without memory it cannot go on: the guest's program ends then, or the whole console program.
 
-The log's `speed:` line has the largest block. When the program must end itself, its last line names the reason and the
+As it comes, that allocator also takes 4 MiB in one piece for blocks of 84 to 512 KiB. Without such a piece 100 KiB could not
+be had any more, while 1 MiB could. `host/horizon/heap.c` builds it again without those pages, in the library's place.
+A thread's stack has 2 MiB, or less when there is no such piece (`host.cpp`). A Vulkan program whose thread still does not
+start ends alone (`patches/virglrenderer`).
+
+The log's `heap:` line has what is free in the sections of each kind, and its `speed:` line the largest block. When the program must end itself, its last line names the reason and the
 functions that led there (`tools/symbolize.py < linux-android.txt` names them), and kaiHEN makes a crash report.
 
 The driver's first block of 64 MiB holds all small memory that the CPU sees, and each submission needs some KiB of it. When

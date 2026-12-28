@@ -7,7 +7,9 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <bit>
+#include <cstdio>
 #include <new>
 
 #include <switch.h>
@@ -75,6 +77,9 @@ void *begin_thread(void *data)
 
 extern "C" {
 
+/* heap.c */
+void ouncarium_describe_heap(char *text, size_t size);
+
 int __real_pthread_create(pthread_t *thread, const pthread_attr_t *attributes,
 	void *(*entry)(void *), void *argument);
 
@@ -84,7 +89,9 @@ int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attributes,
 {
 	/* The GPU driver compiles shaders on whichever thread draws, and libounce's
 	 * usual 128 KiB are not for that. */
-	constexpr std::size_t least_stack = std::size_t{2} << 20;
+	constexpr std::size_t usual_stack = std::size_t{2} << 20;
+	/* When there is no such piece of memory: better than no thread. */
+	constexpr std::size_t least_stack = std::size_t{512} << 10;
 	pthread_attr_t own;
 	if (attributes != nullptr)
 		own = *attributes;
@@ -92,15 +99,28 @@ int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attributes,
 		(void)pthread_attr_init(&own);
 	std::size_t stack = 0;
 	(void)pthread_attr_getstacksize(&own, &stack);
-	if (stack < least_stack)
-		(void)pthread_attr_setstacksize(&own, least_stack);
+	stack = std::max(stack, usual_stack);
 	auto *start = new (std::nothrow) Start{entry, argument};
 	if (start == nullptr)
 		return 12; /* ENOMEM */
-	const int result =
-		__real_pthread_create(thread, &own, begin_thread, start);
+	int result = 0;
+	for (;; stack /= 2) {
+		(void)pthread_attr_setstacksize(&own, stack);
+		result = __real_pthread_create(thread, &own, begin_thread, start);
+		if (result == 0 || stack / 2 < least_stack)
+			break;
+	}
 	if (result != 0)
 		delete start;
+	if (result != 0 || stack < usual_stack) {
+		static unsigned said;
+		if (__atomic_fetch_add(&said, 1U, __ATOMIC_RELAXED) < 8) {
+			char heap[400];
+			ouncarium_describe_heap(heap, sizeof(heap));
+			(void)std::fprintf(stderr, "a thread has %zu KiB for its stack (result %d); %s\n",
+				result == 0 ? stack >> 10 : 0, result, heap);
+		}
+	}
 	return result;
 }
 

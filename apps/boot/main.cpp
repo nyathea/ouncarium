@@ -69,6 +69,9 @@
 #include <switch.h>
 #include <switch2/memory/heap.h>
 
+/* host/horizon/heap.c */
+extern "C" void ouncarium_describe_heap(char *text, size_t size);
+
 namespace {
 
 /* From CMakeLists.txt. */
@@ -1309,6 +1312,9 @@ void run(const Choice &chosen)
 			uml::memory::HeapRegion::instance().committed() >> 20,
 			uml::memory::HeapRegion::reservation() >> 20);
 		log_file.add(text);
+		char heap[400];
+		ouncarium_describe_heap(heap, sizeof(heap));
+		log_file.add(std::string{heap} + '\n');
 		if (fast_clocks)
 			log_file.add("clocks: " + clocks.describe() + "\n");
 	};
