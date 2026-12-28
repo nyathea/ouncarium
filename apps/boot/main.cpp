@@ -48,6 +48,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cxxabi.h>
 #include <fcntl.h>
 #include <fstream>
 #include <iterator>
@@ -59,6 +60,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <typeinfo>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -196,6 +198,20 @@ public:
 		std::lock_guard lock{mutex_};
 		if (file_ >= 0 && !waiting_.empty())
 			put(std::exchange(waiting_, {}));
+	}
+
+	/* When the program must end at once. It takes no memory, and the lock's owner may be the
+	 * one who failed. */
+	void add_last(std::string_view text)
+	{
+		bool is_mine = false;
+		for (unsigned tries = 0; tries < 50 && !(is_mine = mutex_.try_lock()); ++tries)
+			svcSleepThread(10'000'000);
+		if (file_ < 0)
+			return;
+		if (is_mine)
+			(void)!::write(file_, waiting_.data(), waiting_.size());
+		put(text);
 	}
 
 	void close()
@@ -1266,6 +1282,14 @@ void run(const Choice &chosen)
 	bool open_program = true;
 	/* Frames that are left for Linux when the system ends the program. */
 	int left = 5 * 60;
+	const auto largest_block = [] {
+		std::size_t megabytes = 128;
+		void *block = nullptr;
+		while (megabytes != 0 && (block = std::malloc(megabytes << 20)) == nullptr)
+			megabytes /= 2;
+		std::free(block);
+		return megabytes;
+	};
 	const u64 start = armGetSystemTick();
 	bool told_android_up = false;
 	Speed speed;
@@ -1277,11 +1301,11 @@ void run(const Choice &chosen)
 		std::snprintf(text, sizeof(text), "speed: CPU at %.0f MHz, memory %.0f ns; "
 			"guest: %" PRIu64 " M interpreted, %" PRIu64 " M translated, %" PRIu64
 			" M ahead, %.1f s; %lu late wakes; heap %" PRIu64 " MiB free, %" PRIu64
-			" at the least; engine %zu of %zu MiB\n",
+			" at the least, a block of %zu MiB is there; engine %zu of %zu MiB\n",
 			now.megahertz, now.memory_nanoseconds, use.interpreted / 1'000'000,
 			use.translated / 1'000'000, use.ahead / 1'000'000, use.seconds,
 			ouncarium::late_wakes(), heapGetFreeSize() >> 20,
-			std::min(least_free, heapGetFreeSize()) >> 20,
+			std::min(least_free, heapGetFreeSize()) >> 20, largest_block(),
 			uml::memory::HeapRegion::instance().committed() >> 20,
 			uml::memory::HeapRegion::reservation() >> 20);
 		log_file.add(text);
@@ -1446,6 +1470,41 @@ void run(const Choice &chosen)
 }
 
 } // namespace
+
+/* The link takes this for every abort(), which also ends the program after an exception that
+ * nobody expects. The usual one says nothing, and kaiHEN makes no crash report of it. */
+extern "C" [[noreturn]] void __wrap_abort()
+{
+	static std::atomic<bool> is_ending;
+	while (is_ending.exchange(true))
+		svcSleepThread(1'000'000'000);
+	const std::type_info *const thrown = abi::__cxa_current_exception_type();
+	MemoryInfo code{};
+	u32 page{};
+	(void)svcQueryMemory(&code, &page, reinterpret_cast<u64>(&__wrap_abort));
+	char text[700];
+	int length = std::snprintf(text, sizeof(text), "\nThe program ends itself%s%s; heap %" PRIu64
+		" MiB free; at", thrown != nullptr ? " because of " : "",
+		thrown != nullptr ? thrown->name() : "", heapGetFreeSize() >> 20);
+	/* Each function's frame has the place of the one before, and where it goes on. */
+	auto frame = reinterpret_cast<u64>(__builtin_frame_address(0));
+	for (unsigned depth = 0; depth < 20 && frame != 0 && frame % 16 == 0; ++depth) {
+		MemoryInfo stack{};
+		if (R_FAILED(svcQueryMemory(&stack, &page, frame)) || (stack.perm & Perm_R) == 0)
+			break;
+		const auto *const words = reinterpret_cast<const u64 *>(frame);
+		if (words[1] - code.addr < code.size && length < static_cast<int>(sizeof(text)) - 32)
+			length += std::snprintf(text + length, sizeof(text) - static_cast<std::size_t>(length),
+				" program+%#" PRIx64, words[1] - code.addr);
+		if (words[0] <= frame)
+			break;
+		frame = words[0];
+	}
+	text[length++] = '\n';
+	log_file.add_last({text, static_cast<std::size_t>(length)});
+	/* This makes the report, with the places of all threads. */
+	diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_ShouldNotHappen));
+}
 
 int main(int, char **)
 {

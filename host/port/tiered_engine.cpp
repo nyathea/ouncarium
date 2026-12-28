@@ -38,6 +38,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <exception>
 #include <memory>
 #include <optional>
 
@@ -349,6 +351,14 @@ private:
 	BusyCode busy_;
 };
 
+/* Linux ends the guest's program then, and does not know the reason. */
+void say_failure(const char *what) noexcept
+{
+	static std::atomic<unsigned> said;
+	if (said.fetch_add(1, std::memory_order_relaxed) < 16)
+		(void)std::fprintf(stderr, "engine: a program cannot go on: %s\n", what);
+}
+
 class TieredEngine final : public CpuEngine {
 public:
 	explicit TieredEngine(EngineConfiguration configuration)
@@ -379,7 +389,10 @@ public:
 		ExecutionResult result{.reason = ExitReason::fatal};
 		try {
 			result = run_translated(tiers_, request);
+		} catch (const std::exception &error) {
+			say_failure(error.what());
 		} catch (...) {
+			say_failure("an exception");
 		}
 		tiers_.finish_entry();
 		nanoseconds_total.fetch_add(
@@ -409,6 +422,9 @@ public:
 				return {.reason = ExitReason::fatal};
 			preferred_slot_ = borrowed.slot();
 			return jit::a32::run_a32_loop(borrowed.executor(), request);
+		} catch (const std::exception &error) {
+			say_failure(error.what());
+			return {.reason = ExitReason::fatal};
 		} catch (...) {
 			return {.reason = ExitReason::fatal};
 		}

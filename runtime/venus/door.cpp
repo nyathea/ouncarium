@@ -46,6 +46,9 @@ struct Instance final {
 	FUNCTION(CreateDevice);
 	FUNCTION(GetDeviceProcAddr);
 	FUNCTION(DestroyInstance);
+	/* It goes after the last of its devices, which can be later than the program that had both:
+	 * the driver looks into it while it ends a device. */
+	std::atomic<unsigned> users{1};
 };
 
 struct Device final {
@@ -62,6 +65,7 @@ struct Device final {
 	FUNCTION(GetDeviceBufferMemoryRequirements);
 	FUNCTION(GetImageSubresourceLayout);
 #undef FUNCTION
+	Instance *instance{};
 	VkPhysicalDeviceMemoryProperties types{};
 	/* The device itself goes when the last memory of its is gone. */
 	std::atomic<unsigned> users{1};
@@ -96,11 +100,20 @@ Device &device_of(VkDevice device)
 	return *state().devices.find(device)->second;
 }
 
+void leave(Instance *instance)
+{
+	if (instance->users.fetch_sub(1, std::memory_order_acq_rel) != 1)
+		return;
+	instance->DestroyInstance(instance->handle, nullptr);
+	delete instance;
+}
+
 void leave(Device *device)
 {
 	if (device->users.fetch_sub(1, std::memory_order_acq_rel) != 1)
 		return;
 	device->DestroyDevice(device->handle, nullptr);
+	leave(device->instance);
 	delete device;
 	bool last = false;
 	{
@@ -341,6 +354,8 @@ VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical,
 			names.push_back(info.ppEnabledExtensionNames[i]);
 	info.enabledExtensionCount = static_cast<std::uint32_t>(names.size());
 	info.ppEnabledExtensionNames = names.data();
+	/* The driver's largest block for a device. */
+	find_room(std::size_t{32} << 20);
 	const VkResult result = instance.CreateDevice(physical, &info, nullptr, made);
 	if (result != VK_SUCCESS) {
 		(void)std::fprintf(stderr, "vulkan: a program gets no device (result %d)\n", result);
@@ -350,6 +365,8 @@ VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical,
 	}
 	auto *const device = new Device;
 	device->handle = *made;
+	device->instance = &instance;
+	instance.users.fetch_add(1, std::memory_order_relaxed);
 #define LOOK_UP(name) \
 	device->name = reinterpret_cast<PFN_vk##name>(instance.GetDeviceProcAddr(*made, "vk" #name))
 	LOOK_UP(DestroyDevice);
@@ -400,7 +417,7 @@ VKAPI_ATTR void VKAPI_CALL destroy_instance(VkInstance handle, const VkAllocatio
 		std::erase_if(state().physical,
 			[&](const auto &known) { return known.second == gone.get(); });
 	}
-	gone->DestroyInstance(handle, nullptr);
+	leave(gone.release());
 }
 
 /* In MiB. Takes it for a moment, so only for a line in the log. */
@@ -479,6 +496,8 @@ VKAPI_ATTR VkResult VKAPI_CALL allocate(VkDevice handle, const VkMemoryAllocateI
 		real.allocationSize = (real.allocationSize + window_alignment - 1) &
 			~VkDeviceSize{window_alignment - 1};
 	const bool borrowed = borrow(real.allocationSize, visible);
+	if (!borrowed)
+		find_room(real.allocationSize);
 	VkImportMemoryHostPointerInfoEXT pages{};
 	if (visible && window_memory_is_separate()) {
 		/* The test host: the guest can have only what is in the window's memory. */

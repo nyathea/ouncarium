@@ -42,7 +42,7 @@ diff -ru a/darwin/memory/domain_heap.cpp b/darwin/memory/domain_heap.cpp
  }
  
  void *HeapRegion::take(std::size_t bytes, int tag) noexcept
-@@ -112,6 +122,27 @@
+@@ -112,6 +122,33 @@
  		}
  		break;
  	}
@@ -51,26 +51,32 @@ diff -ru a/darwin/memory/domain_heap.cpp b/darwin/memory/domain_heap.cpp
 +	 * made of segments, each taken when the others are full. */
 +	if (found == 0) {
 +		constexpr std::size_t segment = UML_HEAP_SEGMENT_BYTES;
-+		const auto size = (bytes + segment - 1) / segment * segment;
++		auto size = (bytes + segment - 1) / segment * segment;
 +		const auto grown = grown_.load(std::memory_order_relaxed);
-+		if (size <= region_bytes && grown <= region_bytes - size) {
-+			void *const more = mmap(nullptr, size, PROT_NONE,
-+				MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-+			if (more != MAP_FAILED) {
-+				grown_.store(grown + size, std::memory_order_relaxed);
-+				found = reinterpret_cast<std::uintptr_t>(more);
-+				if (base_.load(std::memory_order_relaxed) == 0)
-+					base_.store(found, std::memory_order_release);
-+				if (size > bytes)
-+					give_range_locked(found + bytes, size - bytes);
-+			}
++		void *more = MAP_FAILED;
++		for (;;) {
++			if (size <= region_bytes && grown <= region_bytes - size)
++				more = mmap(nullptr, size, PROT_NONE,
++					MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
++			/* What the host has left can be in small pieces. */
++			if (more != MAP_FAILED || size == bytes)
++				break;
++			size = size / 2 > bytes ? size / 2 : bytes;
++		}
++		if (more != MAP_FAILED) {
++			grown_.store(grown + size, std::memory_order_relaxed);
++			found = reinterpret_cast<std::uintptr_t>(more);
++			if (base_.load(std::memory_order_relaxed) == 0)
++				base_.store(found, std::memory_order_release);
++			if (size > bytes)
++				give_range_locked(found + bytes, size - bytes);
 +		}
 +	}
 +#else
  	if (found == 0 && reserve_locked()) {
  		const auto start = base_.load(std::memory_order_relaxed);
  		if (bytes <= region_bytes && tail_ - start <= region_bytes - bytes) {
-@@ -119,6 +150,7 @@
+@@ -119,6 +156,7 @@
  			tail_ += bytes;
  		}
  	}
@@ -78,7 +84,7 @@ diff -ru a/darwin/memory/domain_heap.cpp b/darwin/memory/domain_heap.cpp
  	os_unfair_lock_unlock(&lock_);
  	if (found == 0)
  		return nullptr;
-@@ -149,6 +181,12 @@
+@@ -149,6 +187,12 @@
  void HeapRegion::give_range(std::uintptr_t start, std::size_t size) noexcept
  {
  	os_unfair_lock_lock(&lock_);
@@ -91,7 +97,7 @@ diff -ru a/darwin/memory/domain_heap.cpp b/darwin/memory/domain_heap.cpp
  	if (start + size == tail_) {
  		tail_ = start;
  		while (free_count_ != 0 &&
-@@ -157,7 +195,6 @@
+@@ -157,7 +201,6 @@
  			tail_ = free_[free_count_ - 1].start;
  			--free_count_;
  		}
@@ -99,7 +105,7 @@ diff -ru a/darwin/memory/domain_heap.cpp b/darwin/memory/domain_heap.cpp
  		return;
  	}
  	std::size_t index = 0;
-@@ -183,7 +220,6 @@
+@@ -183,7 +226,6 @@
  		free_[index] = {start, size};
  		++free_count_;
  	}

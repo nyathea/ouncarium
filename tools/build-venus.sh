@@ -26,10 +26,13 @@ compile='
 	export compile="$1" venus="$2" port="$3" out="$4" tools="$5"
 	cd "$venus/virglrenderer/src"
 	rm -f "${out:?}"/*.o "${out:?}/libvenus.a"
+	# All programs are in one process, which does not end with them: ..._WORKER_THREAD makes the
+	# receiver give back what a program that was ended still had.
 	# Mesa has the same helpers, in other versions: only the names of the receiver stay visible.
 	files="$(ls venus/*.c | grep -v vkr_library.c) mesa/util/hash_table.c mesa/util/ralloc.c
 		mesa/util/u_debug.c mesa/util/u_math.c"
 	echo $files | tr " " "\n" | xargs -P 8 -n 1 sh -c "$compile -std=gnu11 -O2 -w -DVENUS_RECEIVER -DNDEBUG \
+		-DENABLE_RENDER_SERVER_WORKER_THREAD=1 \
 		-ffunction-sections -fdata-sections -fvisibility=default \
 		-I\"\$port\" -include port.h -I. -Imesa -Imesa/compat -Imesa/pipe -Igallium/include -Ivenus \
 		-I\"\$venus/protocol\" -I\"\$venus/vulkan-headers/include\" -I\"\$venus/vulkan-headers/include/vulkan\" \

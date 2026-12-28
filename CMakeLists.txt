@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.25)
 project(ouncarium LANGUAGES C CXX ASM)
 
 # The day of the build: 20261228.0 for a release, 20261228-test1 before it.
-set(OUNCARIUM_VERSION 20261228-test1)
+set(OUNCARIUM_VERSION 20261228-test2)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -433,7 +433,7 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
         COMMAND
             ${DEVKITA64}/bin/aarch64-none-elf-g++ -specs=${LIBOUNCE}/switch.specs
             -mcpu=cortex-a78c+crypto -mtp=soft -fPIE -Wl,-Map,${PROGRAM}.map
-            -Wl,--wrap=pthread_create -Wl,--wrap=fcntl -Wl,--no-warn-rwx-segments
+            -Wl,--wrap=pthread_create -Wl,--wrap=fcntl -Wl,--wrap=abort -Wl,--no-warn-rwx-segments
             $<TARGET_OBJECTS:boot> -Wl,--start-group ${_library_files} ${_archives} -Wl,--end-group
             -L${DEVKITPRO}/portlibs/switch2/lib -L${DEVKITPRO}/portlibs/switch/lib -L${LIBOUNCE}/lib
             -lcurl -lz -lkaihen -lnx -o ${PROGRAM}.elf

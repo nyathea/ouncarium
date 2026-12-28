@@ -3,7 +3,8 @@
 """Name the addresses in a report.
 
 symbolize.py < FILE
-	kernel+0x... addresses, as build/linux/boot prints them.
+	kernel+0x... addresses, as build/linux/boot prints them, and the program+0x... ones
+	of the console's log.
 symbolize.py CRASH_REPORT LOG
 	kaiHEN's crash report of Ouncarium. LOG is the program's linux-*.txt of the same
 	run, which has the kernel's address. Both programs must be the ones in build."""
@@ -39,9 +40,12 @@ class Symbols:
 def main():
 	kernel = Symbols(root / "build/kernel/vmlinux", LINKED_AT)
 	if len(sys.argv) < 2:
+		console = root / "build/horizon/ouncarium.elf"
+		parts = {"kernel": kernel, "program": Symbols(console) if console.exists() else None}
 		for line in sys.stdin:
-			sys.stdout.write(re.sub(r"kernel\+0x([0-9a-f]+)",
-				lambda match: f"{match.group(0)} {kernel.name(int(match.group(1), 16))}", line))
+			sys.stdout.write(re.sub(r"(kernel|program)\+0x([0-9a-f]+)", lambda match:
+				f"{match.group(0)} {parts[match.group(1)].name(int(match.group(2), 16))}"
+				if parts[match.group(1)] else match.group(0), line))
 		return
 	report = open(sys.argv[1], errors="replace").read()
 	start = code = 0

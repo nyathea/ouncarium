@@ -143,6 +143,16 @@ more, and gives them back later. `tools/build-mesa.sh` renames the driver's `mal
 
 Android's ordinary windows borrow too, but only when the heap has less than 256 MiB left or no block that is large enough
 (`find_room()`). A window of 1920x1080 needs 8.4 MiB in one piece. Without that, apps ended because they got no picture.
+A new Vulkan device needs 32 MiB in one piece and finds it in the same way.
+What a program still had when Android ended it is given back at once; its instance goes after its last device (`door.cpp`).
+
+The heap can have much left and still no large block. libounce's allocator puts blocks above 4 MiB into sections of 32 MiB,
+which hold three such windows or one of the driver's blocks of 16 MiB, and the rest of a section is for smaller ones only.
+So the engine, whose memory grows by 8 MiB at a time, takes smaller pieces when there is no such block (patch 0010).
+Without memory it cannot go on: the guest's program ends then, or the whole console program.
+
+The log's `speed:` line has the largest block. When the program must end itself, its last line names the reason and the
+functions that led there (`tools/symbolize.py < linux-android.txt` names them), and kaiHEN makes a crash report.
 
 The driver's first block of 64 MiB holds all small memory that the CPU sees, and each submission needs some KiB of it. When
 programs filled it, Vulkan said "device lost". `room_horizon.cpp` keeps its last 1 MiB for submissions.
