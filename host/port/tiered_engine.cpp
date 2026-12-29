@@ -42,10 +42,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <exception>
 #include <memory>
 #include <optional>
+#include <span>
+#include <thread>
 #include <utility>
 
 namespace uml::cpu::arm64::detail {
@@ -188,13 +191,15 @@ public:
 		single_step_ = false;
 		compiled_ = false;
 		joined_ = false;
-		if (!gadgets_.begin_execution(generation, pc))
-			return false;
-		open_ = true;
-		if (wants_jit(busy_.find(pc, generation)) && !go_to_jit(generation)) {
-			end_execution();
+		ouncarium::trouble = nullptr;
+		if (!gadgets_.begin_execution(generation, pc)) {
+			ouncarium::trouble = "its address space cannot be entered";
 			return false;
 		}
+		open_ = true;
+		/* If it cannot, run_block() finds out. */
+		if (wants_jit(busy_.find(pc, generation)))
+			(void)go_to_jit(generation);
 		return true;
 	}
 
@@ -221,6 +226,110 @@ public:
 		std::size_t &executed)
 	{
 		executed = 0;
+		ouncarium::trouble = nullptr;
+		try {
+			const auto event = run_next(cpu, memory, generation, executed);
+			if (event != EngineEvent::fatal) [[likely]]
+				return event;
+		} catch (const std::exception &error) {
+			ouncarium::trouble = error.what();
+			say_trouble(cpu, memory);
+			const auto event = without_jit(cpu, generation);
+			return event == EngineEvent::fatal && may_try_again(cpu.pc) ?
+				EngineEvent::continued : event;
+		}
+		say_trouble(cpu, memory);
+		return without_jit(cpu, generation);
+	}
+
+	[[nodiscard]] bool preempted() const noexcept
+	{
+		return compiled_ ? jit_->preempted() : gadgets_.preempted();
+	}
+	[[nodiscard]] bool renewal_pending(const CpuState &cpu) const noexcept
+	{
+		return compiled_ ? detail::renewal_pending(*jit_, cpu) :
+			detail::renewal_pending(gadgets_, cpu);
+	}
+	[[nodiscard]] std::uint64_t fault_address() const noexcept
+	{
+		return compiled_ ? jit_->fault_address() : gadgets_.fault_address();
+	}
+	[[nodiscard]] ::uml::memory::Access fault_access() const noexcept
+	{
+		return compiled_ ? jit_->fault_access() : gadgets_.fault_access();
+	}
+	[[nodiscard]] bool fault_alignment() const noexcept
+	{
+		return compiled_ ? jit_->fault_alignment() :
+			gadgets_.fault_alignment();
+	}
+	[[nodiscard]] std::uint32_t floating_point_syndrome() const noexcept
+	{
+		return compiled_ ? jit_->floating_point_syndrome() :
+			gadgets_.floating_point_syndrome();
+	}
+
+private:
+	/* What the JIT cannot do, for want of room or because of a fault in it, the
+	 * interpreter can: the program goes on at the instruction where the JIT left
+	 * it. Only when the interpreter's side gives up is it over. */
+	[[nodiscard]] EngineEvent without_jit(
+		CpuState &cpu, unsigned long generation) noexcept
+	{
+		const bool tried = compiled_ || std::exchange(refused_, false);
+		const auto threshold = compile_after.load(std::memory_order_relaxed);
+		if (!tried || threshold == 0)
+			return EngineEvent::fatal;
+		if (compiled_)
+			leave_jit();
+		cpu.clear_exclusive_monitor();
+		busy_.find(cpu.pc, generation).look_again_later(threshold);
+		return EngineEvent::continued;
+	}
+
+	/* The interpreter had no memory for a piece of code. Others give some back
+	 * all the time, and the guest is where the last whole instruction left it. */
+	[[nodiscard]] bool may_try_again(std::uint64_t pc) noexcept
+	{
+		constexpr unsigned most = 20;
+		constexpr auto soon = std::chrono::milliseconds{50};
+		const auto now = std::chrono::steady_clock::now();
+		if (std::exchange(failed_at_, pc) != pc || now - failed_when_ > soon)
+			failures_ = 0;
+		failed_when_ = now;
+		if (++failures_ > most)
+			return false;
+		std::this_thread::sleep_for(std::chrono::milliseconds{1});
+		return true;
+	}
+
+	void say_trouble(const CpuState &cpu,
+		::uml::memory::StaticGuestMemory &memory) const noexcept
+	{
+		static std::atomic<unsigned> said;
+		if (said.fetch_add(1, std::memory_order_relaxed) >= 16)
+			return;
+		char words[8 * 9 + 1]{};
+		for (unsigned index = 0; index < 8; ++index) {
+			std::uint32_t word{};
+			try {
+				(void)memory.fetch(cpu.pc + 4 * index - 16,
+					std::as_writable_bytes(std::span{&word, 1}));
+			} catch (...) {
+			}
+			(void)std::snprintf(words + 9 * index, 10, " %08x", word);
+		}
+		(void)std::fprintf(stderr, "engine: %s could not go on at 0x%llx: %s; code from 16 bytes before:%s\n",
+			compiled_ || refused_ ? "the JIT" : "the interpreter",
+			static_cast<unsigned long long>(cpu.pc),
+			ouncarium::trouble != nullptr ? ouncarium::trouble : "no reason given", words);
+	}
+
+	[[nodiscard]] EngineEvent run_next(CpuState &cpu,
+		::uml::memory::StaticGuestMemory &memory, unsigned long generation,
+		std::size_t &executed)
+	{
 		ouncarium::count(ouncarium::Count::dispatches);
 		const auto code = busy_.find(cpu.pc, generation);
 		const bool compiled = wants_jit(code);
@@ -231,8 +340,10 @@ public:
 			cpu.clear_exclusive_monitor();
 			if (!compiled)
 				leave_jit();
-			else if (!go_to_jit(generation))
+			else if (!go_to_jit(generation)) {
+				refused_ = true;
 				return EngineEvent::fatal;
+			}
 		}
 		/* One instruction at a time is not worth translating, so then there
 		 * is no other engine to go on with. */
@@ -277,35 +388,6 @@ public:
 		return event;
 	}
 
-	[[nodiscard]] bool preempted() const noexcept
-	{
-		return compiled_ ? jit_->preempted() : gadgets_.preempted();
-	}
-	[[nodiscard]] bool renewal_pending(const CpuState &cpu) const noexcept
-	{
-		return compiled_ ? detail::renewal_pending(*jit_, cpu) :
-			detail::renewal_pending(gadgets_, cpu);
-	}
-	[[nodiscard]] std::uint64_t fault_address() const noexcept
-	{
-		return compiled_ ? jit_->fault_address() : gadgets_.fault_address();
-	}
-	[[nodiscard]] ::uml::memory::Access fault_access() const noexcept
-	{
-		return compiled_ ? jit_->fault_access() : gadgets_.fault_access();
-	}
-	[[nodiscard]] bool fault_alignment() const noexcept
-	{
-		return compiled_ ? jit_->fault_alignment() :
-			gadgets_.fault_alignment();
-	}
-	[[nodiscard]] std::uint32_t floating_point_syndrome() const noexcept
-	{
-		return compiled_ ? jit_->floating_point_syndrome() :
-			gadgets_.floating_point_syndrome();
-	}
-
-private:
 	[[nodiscard]] bool wants_jit(const BusyCode::Lookup &code) noexcept
 	{
 		const auto threshold = compile_after.load(std::memory_order_relaxed);
@@ -357,8 +439,11 @@ private:
 	{
 		if (jit_ == nullptr) {
 			borrowed_.emplace(borrow_jit_executor(session_, preferred_slot_));
-			if (!*borrowed_)
+			if (!*borrowed_) {
+				borrowed_.reset();
+				ouncarium::trouble = "no JIT is free";
 				return false;
+			}
 			preferred_slot_ = borrowed_->slot();
 			jit_ = &borrowed_->executor();
 		}
@@ -368,8 +453,10 @@ private:
 		jit_->use_table(gadgets_.table_for(generation));
 		if (!joined_) {
 			jit_->set_single_step(single_step_);
-			if (!jit_->join_execution(generation, gadgets_.entered_context()))
+			if (!jit_->join_execution(generation, gadgets_.entered_context())) {
+				ouncarium::trouble = "the JIT is not ready";
 				return false;
+			}
 			joined_ = true;
 		}
 		compiled_ = true;
@@ -411,6 +498,11 @@ private:
 	bool open_{};
 	/* The JIT takes part in it. */
 	bool joined_{};
+	/* It could not. */
+	bool refused_{};
+	std::uint64_t failed_at_{1};
+	std::chrono::steady_clock::time_point failed_when_{};
+	unsigned failures_{};
 	/* Which of the two has the run, or had the last one. */
 	bool compiled_{};
 	bool single_step_{};
@@ -455,6 +547,9 @@ public:
 		ExecutionResult result{.reason = ExitReason::fatal};
 		try {
 			result = run_translated(tiers_, request);
+			if (result.reason == ExitReason::fatal) [[unlikely]]
+				say_failure(ouncarium::trouble != nullptr ?
+					ouncarium::trouble : "no reason given");
 		} catch (const std::exception &error) {
 			say_failure(error.what());
 		} catch (...) {

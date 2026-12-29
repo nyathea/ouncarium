@@ -1,0 +1,33 @@
+When the JIT could not go on with a program, nobody learned why: the reason was only counted,
+and only in a build for measuring. Now it leaves the reason in host/port/marks.hpp, and
+host/port/tiered_engine.cpp writes it to the log and goes on with the interpreter.
+
+diff --git a/darwin/cpu/arm64/jit/jit_executor_v2.cpp b/darwin/cpu/arm64/jit/jit_executor_v2.cpp
+index 7143b6fa6..ff59c6808 100644
+--- a/darwin/cpu/arm64/jit/jit_executor_v2.cpp
++++ b/darwin/cpu/arm64/jit/jit_executor_v2.cpp
+@@ -1062,6 +1062,12 @@ JitExecutor::Implementation::place_v2_single(
+ }
+ 
+ void JitExecutor::Implementation::note_v2_status(V2Status status) noexcept {
++  static constexpr const char *names[] = {
++      nullptr, nullptr, "its code cannot be read", "a unit is too long",
++      "an instruction cannot be translated", "no room for its code",
++      "its code cannot be placed", "its records do not fit"};
++  if (const auto *name = names[static_cast<unsigned>(status)])
++    ouncarium::trouble = name;
+ #if UML_JIT_RUNTIME_DIAGNOSTICS
+   auto &counts = cache_validation_diagnostics_;
+   switch (status) {
+diff --git a/darwin/cpu/arm64/jit/v2/v2_runtime.cpp b/darwin/cpu/arm64/jit/v2/v2_runtime.cpp
+index 8bd5122fc..b2ab3a843 100644
+--- a/darwin/cpu/arm64/jit/v2/v2_runtime.cpp
++++ b/darwin/cpu/arm64/jit/v2/v2_runtime.cpp
+@@ -371,6 +371,7 @@ std::uint64_t terminal(::uml::cpu::arm64::CpuState* cpu, ::uml::memory::Tlb* tlb
+     case Helper::sme_memory:
+         return uml_arm64_jit_execute_sme(cpu, tlb, site->instruction);
+     case Helper::fatal:
++        ouncarium::trouble = "a stub without a record";
+         break;
+     }
+     return pack_jit_result(Event::fatal, 0);

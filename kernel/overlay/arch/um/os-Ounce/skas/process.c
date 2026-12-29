@@ -557,6 +557,7 @@ void userspace(struct uml_pt_regs *registers)
 		default:
 			os_warn("Darwin: fatal guest event %d at ip 0x%lx\n",
 				event, UPT_IP(registers));
+			ounce_say_where(UPT_IP(registers));
 			fatal_sigsegv();
 		}
 		darwin_timer_poll(registers);

@@ -12,6 +12,8 @@ struct uml_pt_regs;
 
 /* app_code.c: these addresses of the current process run often. */
 void ounce_note_code(const unsigned long long *places, unsigned int count);
+/* Says in the log which program this is, and what it has at the address. */
+void ounce_say_where(unsigned long place);
 
 /* A mutex on ounce_wait(): 0 free, 1 held, 2 held with waiters. */
 struct ounce_lock {

@@ -45,6 +45,9 @@ struct alignas(64) Mark final {
 inline constinit Mark marks[8]{};
 inline constinit thread_local Mark *own_mark = nullptr;
 
+/* Why the engine could not go on with a program, for the log. */
+inline constinit thread_local const char *trouble = nullptr;
+
 inline void count(Count what) noexcept
 {
 	if (own_mark == nullptr)

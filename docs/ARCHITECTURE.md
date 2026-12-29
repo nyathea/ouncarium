@@ -53,6 +53,9 @@ There are three ways to run guest code, and `host/port/tiered_engine.cpp` choose
 - **Changes between them** happen millions of times a minute. A guest entry is one for all three: the JIT joins the address space
   that the interpreter's side entered, and the floating-point environment stays in the CPU's registers (patch 0014). A function made ahead of time
   that the JIT's code calls over and over for a moment only, such as `malloc()`, goes to the JIT too, after 1,024 times.
+- **When one of them cannot go on**, for want of memory for example, the program does not end: the interpreter does what the
+  JIT could not, and tries its own work again up to 20 times. The log has the reason: `engine: the JIT could not go on at …`
+  (patch 0015). If the program ends after all, Linux adds which one it was and in which library.
 - **Exclusive loads and stores** (`LDXR`, `STXR`) work on the value: the load keeps the address and what it read, the store is
   one compare-and-swap (patch 0011). Upstream's JIT stops all other CPUs for each pair that does not fit into one unit, which
   took up to 30 µs with six busy threads.

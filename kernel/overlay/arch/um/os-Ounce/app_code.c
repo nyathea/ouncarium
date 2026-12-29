@@ -31,6 +31,7 @@
 #define NOT_IN_USE 700
 
 void ounce_note_code(const unsigned long long *places, unsigned int count);
+void ounce_say_where(unsigned long place);
 
 static struct app_file {
 	struct file *file;
@@ -111,6 +112,27 @@ void ounce_note_code(const unsigned long long *places, unsigned int count)
 				((unsigned long long)vma->vm_pgoff << PAGE_SHIFT));
 	}
 	mutex_unlock(&files_lock);
+	mmap_read_unlock(mm);
+}
+
+void ounce_say_where(unsigned long place)
+{
+	struct mm_struct *mm = current->mm;
+	struct vm_area_struct *vma;
+
+	if (!mm || mmap_read_lock_killable(mm))
+		return;
+	vma = vma_lookup(mm, place);
+	if (vma && vma->vm_file)
+		pr_err("%s (%d, thread %d): 0x%lx is at 0x%llx of %pD4\n",
+		       current->group_leader->comm, current->tgid, current->pid, place,
+		       (unsigned long long)(place - vma->vm_start) +
+				((unsigned long long)vma->vm_pgoff << PAGE_SHIFT),
+		       vma->vm_file);
+	else
+		pr_err("%s (%d, thread %d): 0x%lx is in %s\n",
+		       current->group_leader->comm, current->tgid, current->pid, place,
+		       vma ? "memory without a file" : "no mapping");
 	mmap_read_unlock(mm);
 }
 
