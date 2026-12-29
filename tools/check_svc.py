@@ -21,6 +21,8 @@ UNREACHED = {
     0x52: ("svcUnmapTransferMemory",
            "tmemClose() calls it only for memory that svcMapTransferMemory"
            " (0x51) mapped, and that wrapper is not linked"),
+    0x2C: ("svcMapPhysicalMemory", "console_check.cpp calls it only when the host game's signed rights have it"),
+    0x2D: ("svcUnmapPhysicalMemory", "the same"),
 }
 
 

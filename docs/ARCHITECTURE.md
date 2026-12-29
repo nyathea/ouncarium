@@ -32,6 +32,11 @@ suits a desktop, but Android's zygote does not fit in it.
 | The kernel maps blocks of 2 MiB only when address and memory are equally far into one | `host/horizon/code_address.hpp` picks such addresses. A read anywhere in RAM then takes about as long as the memory itself |
 | Six cores and about 9 GiB of heap for an application | Six guest CPUs, and all RAM for Android but 1,500 MiB |
 
+Two of these rows are in doubt. The signed rights of Ocarina of Time have `svcMapPhysicalMemory` (the row is from Mario Kart World),
+and kaiHEN's loader passes a fault on to the program. "Check what the console allows" among the options tries both
+(`apps/boot/console_check.cpp`), asks how much memory the system's menus use, and saves the signed rights of the system's programs for
+`tools/rights.py`: with them kaiHEN could start a plugin that lives in other memory.
+
 `TPIDR_EL0` is free for the program. Clang finds thread-local variables through it, while libounce keeps its
 thread pointer elsewhere, so each thread copies the pointer when it starts (`host/horizon/host.cpp`).
 

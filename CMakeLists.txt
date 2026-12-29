@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.25)
 project(ouncarium LANGUAGES C CXX ASM)
 
 # The day of the build: 20261228.0 for a release, 20261228-test1 before it.
-set(OUNCARIUM_VERSION 20261229-test4)
+set(OUNCARIUM_VERSION 20261229-test5)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -434,6 +434,7 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
         apps/boot/android.cpp
         apps/boot/battery.cpp
         apps/boot/clocks.cpp
+        apps/boot/console_check.cpp
         apps/boot/disk.cpp
         apps/boot/display.cpp
         apps/boot/fetch.cpp

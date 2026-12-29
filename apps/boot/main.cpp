@@ -7,6 +7,7 @@
 #include "android.hpp"
 #include "battery.hpp"
 #include "clocks.hpp"
+#include "console_check.hpp"
 #include "disk.hpp"
 #include "menu.hpp"
 #include "display.hpp"
@@ -844,10 +845,28 @@ bool download_android()
 	return open_program && tell(page.title, result);
 }
 
+/* False when the system wants the program to end. */
+bool check_what_is_allowed()
+{
+	const std::string title = "What the console allows";
+	const std::string path = std::string{directory} + "/linux-console";
+	Log log;
+	log.open(path + ".txt");
+	log.add("version " + std::string{version} + "\n");
+	bool open_program = true;
+	const std::string result = check_console([&log](const std::string &text) { log.add(text); },
+		[&](const std::string &text) {
+			show({.title = title, .text = {text}});
+			return open_program = frame();
+		}, (path + ".bin").c_str());
+	log.close();
+	return open_program && tell(title, result + " The log is /switch/ouncarium/linux-console.txt.");
+}
+
 /* Returns what to start, if it is one of the options, and nothing otherwise. */
 const Choice *change_options(bool &open_program)
 {
-	enum class Option { clocks, cpus, overlay, disk, swap, apps, code, test, back };
+	enum class Option { clocks, cpus, overlay, disk, swap, apps, code, test, check, back };
 	std::size_t at = 0;
 	for (;;) {
 		const auto files = find_android_files();
@@ -888,6 +907,9 @@ const Choice *change_options(bool &open_program)
 		}
 		add(Option::test, {"Test the graphics and the video decoder", "",
 			"It takes a minute, and the program ends after it."});
+		add(Option::check, {"Check what the console allows", "",
+			"For new ideas: rights of programs, memory, and faults on purpose. It changes nothing on the "
+			"console. It may end the program with a crash report, which is a result too."});
 		add(Option::back, {"Back"});
 		menu.at = std::min(at, menu.entries.size() - 1);
 		const Answer answer = ask(menu);
@@ -926,6 +948,11 @@ const Choice *change_options(bool &open_program)
 			break;
 		case Option::test:
 			return &test_hardware;
+		case Option::check:
+			open_program = check_what_is_allowed();
+			if (!open_program)
+				return nullptr;
+			break;
 		case Option::back:
 			return nullptr;
 		}
