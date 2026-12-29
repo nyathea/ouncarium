@@ -24,9 +24,9 @@ constexpr std::uint64_t system_download = 1'097'631'652;
 constexpr const char *system_sha256 = "f3b3f5ff05f5d9fd19d3fe1de285d8ddd201c6fc102687d219fb6fe43b264e84";
 constexpr const char *command_line_sha256 = "4204d28f1ef1f71a869830c86f2d0547477e8220e682769f084fa24e31ff85fa";
 constexpr const char *code_url = "https://github.com/nyathea/ouncarium/releases/download/android-los24-r44/"
-	"aot.bin.xz";
-constexpr std::uint64_t code_download = 135'282'040, code_bytes = 609'050'624;
-constexpr const char *code_sha256 = "97838343ee3bb9c192b829f0f29230d577605265c4452e333d2c05c0152c7c50";
+	"aot-20261229.bin.xz";
+constexpr std::uint64_t code_download = 130'908'108, code_bytes = 575'045'632;
+constexpr const char *code_sha256 = "9d481da334f8b7ccb346efd8bc5a43a542b97d9a320e581850e77299fbd6d552";
 
 /* Of the system disk: its partition table, and the header of init_boot at 20 KiB. */
 constexpr std::size_t beginning_bytes = 65536;

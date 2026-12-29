@@ -31,9 +31,10 @@ RELEASE = "lineage24-mainline6.18-4k-20261224-los24-r44"
 KERNARIUM = "https://github.com/imxieyi/Kernarium/releases/download/andarium-1.4/"
 OUNCARIUM = "https://github.com/nyathea/ouncarium/releases/download/android-los24-r44/"
 SYSTEM = (KERNARIUM + RELEASE + ".tar.gz", "a257459c84193f7665f8bdc6c71c4d87b4d2f3ba4c509ab223b0c03d62e8fb97")
-# Android's libraries, converted ahead of time for the console's CPU (tools/convert-android.py).
-CODE = (OUNCARIUM + "aot.bin.xz", "c4cb99750bde6756b8587e679f8ec01d55b3d52efef630cf29bcaf070b23201c")
-CODE_SHA256 = "97838343ee3bb9c192b829f0f29230d577605265c4452e333d2c05c0152c7c50"
+# Android's libraries, converted ahead of time for the console's CPU (tools/convert-android.py). A new one gets a new
+# name, because earlier versions still look for theirs.
+CODE = (OUNCARIUM + "aot-20261229.bin.xz", "c03c7d8eb0d3628fb76aeabbc7e16cf8664d2948d8bafa33d61bc6361abbb92a")
+CODE_SHA256 = "9d481da334f8b7ccb346efd8bc5a43a542b97d9a320e581850e77299fbd6d552"
 # The same as Kernarium has it, which is slower and comes instead when the first is missing.
 OTHER_CODE = (KERNARIUM + RELEASE + "-aot.tar.gz", "3068d6843a42ffdd7382a392e45bbe4c590b73b1806be6fddbbb6763b1e0d470")
 SECTOR, ENTRY = 512, 128

@@ -263,7 +263,7 @@ them.
 | What | How much |
 | --- | --- |
 | Android's RAM | what is free but 1,500 MiB, at most 8 GiB (`choose_ram()`), some 6.4 GiB |
-| `aot.bin` | 581 MiB |
+| `aot.bin` | 548 MiB |
 | Code of apps | at most 64 MiB, for seconds 128 MiB while it is made; none without an app in use |
 | Translated code, twice | 2 x 96 MiB |
 | Engine's own heap | grows by 8 MiB |
