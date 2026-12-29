@@ -257,7 +257,9 @@ bool Virgl::create_resource(std::uint32_t resource, const Shape &shape)
 	if (!added)
 		return false;
 	place->second.memory = std::make_shared<GuestMemory>(Backing{});
-	if (shape.target == PIPE_BUFFER && (shape.bind & ~guest_only) == 0)
+	/* One without any use is for the GPU as well: the guest's program filled it before it
+	 * said what it is for (GL_COPY_WRITE_BUFFER), and may draw with it. */
+	if (shape.target == PIPE_BUFFER && shape.bind != 0 && (shape.bind & ~guest_only) == 0)
 		return true;
 	if (Planes::asked_for(shape)) {
 		place->second.planes = Planes::make(shape);

@@ -155,6 +155,9 @@ private:
 	[[nodiscard]] State own(void *state, Delete function);
 	[[nodiscard]] const Object *find(unsigned kind, std::uint32_t handle) const noexcept;
 	[[nodiscard]] Texture texture(std::uint32_t resource);
+	/* Null, and a complaint when the guest named one, if it is no buffer that reaches so far. */
+	[[nodiscard]] Texture buffer(std::uint32_t resource, const char *use,
+		std::uint32_t offset = 0);
 	/* The same for a view, which may want one area of a film's picture. */
 	[[nodiscard]] Texture viewed(std::uint32_t resource, pipe_sampler_view &view,
 		std::uint32_t layers);

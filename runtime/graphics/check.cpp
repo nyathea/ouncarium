@@ -22,7 +22,8 @@ constexpr unsigned height = 720;
 constexpr std::uint32_t context = 1;
 
 /* The guest's names for things. */
-enum : std::uint32_t { picture = 1, corners, squares, film, numbers = 20, captured };
+enum : std::uint32_t { picture = 1, corners, squares, film, numbers = 20, captured, loose_corners,
+	loose_indices };
 enum : std::uint32_t { blend_off = 1, blend_on, rasterizer, depth_stencil, layout, vertex_shader,
 	colour_shader, texture_shader, surface, view, sampler, film_views,
 	compute_shader = 40, geometry_shader, control_shader, evaluation_shader, reading_shader,
@@ -402,6 +403,34 @@ bool check_newer(Renderer &renderer, std::vector<Colour> &pixels, const Tell &te
 		look("shader that reads the picture", next, width / 2, height / 2, {51, 153, 255, 255});
 	} else {
 		tell("no shaders that read the picture");
+	}
+
+	/* Buffers that the guest made without saying what for, as programs do that fill them
+	 * through GL_COPY_WRITE_BUFFER. */
+	{
+		auto placed = all_corners;
+		std::array<std::uint16_t, 4> order{9, 8, 11, 10};
+		const auto make = [&](std::uint32_t resource, std::span<std::byte> bytes) {
+			const auto size = static_cast<std::uint32_t>(bytes.size());
+			good = renderer.create_resource(resource, {.target = 0,
+				.format = VIRGL_FORMAT_R8_UNORM, .bind = 0, .width = size, .height = 1,
+				.depth = 1, .layers = 1}) && renderer.set_backing(resource, {bytes}) &&
+				renderer.transfer(context, {.resource = resource, .box = {.width = size,
+					.height = 1, .depth = 1}, .to_host = true}) && good;
+		};
+		make(loose_corners, bytes_of(placed));
+		make(loose_indices, bytes_of(order));
+		Commands next;
+		next.clear(0, 1, 0);
+		next.add(VIRGL_CCMD_SET_INDEX_BUFFER, 0, {loose_indices, sizeof(order[0]), 0});
+		next.add(VIRGL_CCMD_DRAW_VBO, 0, {0, order.size(), 5, 1, 1, 0, 0, 0, 0, 0, ~0U, 0});
+		look("indices in a buffer for anything", next, width / 2, height / 2, {0, 0, 255, 255});
+		Commands more;
+		more.clear(0, 1, 0);
+		more.add(VIRGL_CCMD_SET_VERTEX_BUFFERS, 0, {sizeof(Corner), 0, loose_corners});
+		more.draw(8, 4, 5);
+		more.add(VIRGL_CCMD_SET_VERTEX_BUFFERS, 0, {sizeof(Corner), 0, corners});
+		look("vertices in a buffer for anything", more, width / 2, height / 2, {0, 0, 255, 255});
 	}
 
 	Commands next;

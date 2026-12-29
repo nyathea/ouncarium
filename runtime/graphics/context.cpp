@@ -8,6 +8,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 namespace ouncarium::graphics {
 namespace {
@@ -135,16 +136,21 @@ bool inside(const pipe_resource &texture, unsigned level, const pipe_box &box)
 
 void complain(const char *format, ...)
 {
-	static unsigned left = 50;
-	if (left == 0)
+	/* So many of each kind, so that one that comes with every picture leaves room for others. */
+	constexpr unsigned most = 8;
+	static std::mutex mutex;
+	static std::unordered_map<const char *, unsigned> told;
+	const std::lock_guard lock{mutex};
+	auto &count = told[format];
+	if (count == most)
 		return;
-	--left;
+	++count;
 	char text[512];
 	std::va_list arguments;
 	va_start(arguments, format);
 	(void)std::vsnprintf(text, sizeof(text), format, arguments);
 	va_end(arguments);
-	std::fprintf(stderr, "graphics: %s%s\n", text, left == 0 ? " (no more of these)" : "");
+	std::fprintf(stderr, "graphics: %s%s\n", text, count == most ? " (no more of these)" : "");
 }
 
 GuestMemory::GuestMemory(const Backing &pieces)
@@ -253,6 +259,17 @@ Texture Context::texture(std::uint32_t resource)
 		planes.reset();
 	}
 	return image;
+}
+
+Texture Context::buffer(std::uint32_t resource, const char *use, std::uint32_t offset)
+{
+	if (resource == 0)
+		return nullptr;
+	auto found = texture(resource);
+	if (found != nullptr && found->target == PIPE_BUFFER && offset <= found->width0)
+		return found;
+	complain("resource %u, from byte %u, is no buffer for %s", resource, offset, use);
+	return nullptr;
 }
 
 Texture Context::viewed(std::uint32_t resource, pipe_sampler_view &view, std::uint32_t layers)
@@ -902,19 +919,16 @@ void Context::set_vertex_buffers(Words words)
 			continue;
 		buffer.stride = words[VIRGL_SET_VERTEX_BUFFER_STRIDE(index)];
 		buffer.offset = words[VIRGL_SET_VERTEX_BUFFER_OFFSET(index)];
-		buffer.texture = texture(words[VIRGL_SET_VERTEX_BUFFER_HANDLE(index)]);
-		if (buffer.texture != nullptr && (buffer.texture->target != PIPE_BUFFER ||
-				buffer.offset > buffer.texture->width0))
-			buffer.texture = nullptr;
+		buffer.texture = this->buffer(words[VIRGL_SET_VERTEX_BUFFER_HANDLE(index)], "vertices",
+			buffer.offset);
 	}
 	vertices_changed_ = true;
 }
 
 void Context::set_index_buffer(Words words)
 {
-	index_buffer_ = texture(words[VIRGL_SET_INDEX_BUFFER_HANDLE]);
-	if (index_buffer_ == nullptr || words.size() <= VIRGL_SET_INDEX_BUFFER_OFFSET ||
-	    index_buffer_->target != PIPE_BUFFER) {
+	index_buffer_ = buffer(words[VIRGL_SET_INDEX_BUFFER_HANDLE], "indices");
+	if (index_buffer_ == nullptr || words.size() <= VIRGL_SET_INDEX_BUFFER_OFFSET) {
 		index_buffer_ = nullptr;
 		return;
 	}
@@ -968,12 +982,12 @@ void Context::set_uniform_buffer(Words words)
 	const auto index = words[VIRGL_SET_UNIFORM_BUFFER_INDEX];
 	if (stage >= stages || index >= slots)
 		return;
-	auto resource = texture(words[VIRGL_SET_UNIFORM_BUFFER_RES_HANDLE]);
 	pipe_constant_buffer buffer{};
-	buffer.buffer = resource.get();
 	buffer.buffer_offset = words[VIRGL_SET_UNIFORM_BUFFER_OFFSET];
-	if (resource == nullptr || resource->target != PIPE_BUFFER ||
-	    buffer.buffer_offset >= resource->width0)
+	auto resource = this->buffer(words[VIRGL_SET_UNIFORM_BUFFER_RES_HANDLE], "constants",
+		buffer.buffer_offset);
+	buffer.buffer = resource.get();
+	if (resource == nullptr || buffer.buffer_offset == resource->width0)
 		resource = nullptr;
 	else
 		buffer.buffer_size = std::min(words[VIRGL_SET_UNIFORM_BUFFER_LENGTH],
@@ -995,9 +1009,9 @@ void Context::set_shader_buffers(Words words)
 	std::array<pipe_shader_buffer, slots> buffers{};
 	std::array<Texture, slots> kept;
 	for (std::size_t index = 0; index < count; ++index) {
-		auto resource = texture(words[VIRGL_SET_SHADER_BUFFER_RES_HANDLE(index)]);
 		const auto offset = words[VIRGL_SET_SHADER_BUFFER_OFFSET(index)];
-		if (resource == nullptr || resource->target != PIPE_BUFFER || offset >= resource->width0)
+		auto resource = buffer(words[VIRGL_SET_SHADER_BUFFER_RES_HANDLE(index)], "shaders", offset);
+		if (resource == nullptr || offset == resource->width0)
 			continue;
 		buffers[index].buffer = resource.get();
 		buffers[index].buffer_offset = offset;
@@ -1233,10 +1247,13 @@ void Context::draw(Words words)
 	if (target_is_missing_)
 		return;
 	/* Without these, drivers crash instead of drawing nothing. */
-	if (shaders_[VIRGL_SHADER_VERTEX] == nullptr || shaders_[VIRGL_SHADER_FRAGMENT] == nullptr ||
-	    rasterizer_ == nullptr || blend_ == nullptr || depth_stencil_ == nullptr ||
-	    layout_ == nullptr || (indexed && index_buffer_ == nullptr)) {
-		complain("a drawing without its shaders, state or indices");
+	const char *const missing = shaders_[VIRGL_SHADER_VERTEX] == nullptr ? "vertex shader" :
+		shaders_[VIRGL_SHADER_FRAGMENT] == nullptr ? "fragment shader" :
+		rasterizer_ == nullptr ? "rasterizer" : blend_ == nullptr ? "blending" :
+		depth_stencil_ == nullptr ? "depth and stencil" : layout_ == nullptr ? "layout" :
+		indexed && index_buffer_ == nullptr ? "indices" : nullptr;
+	if (missing != nullptr) {
+		complain("a drawing without its %s", missing);
 		return;
 	}
 	if (vertices_changed_) {

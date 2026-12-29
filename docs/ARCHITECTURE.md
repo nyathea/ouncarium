@@ -154,6 +154,8 @@ Virgl is Mesa's own driver interface, Gallium, sent through a queue. virglrender
 `runtime/graphics` calls the driver itself, so nothing goes through OpenGL twice. Shaders come as TGSI text;
 `patches/mesa/0005` teaches Mesa's reader of it all of OpenGL ES 3.2. `virgl_capabilities.cpp` offers what the driver has.
 
+- **A buffer can come without a use**, when a program fills it through `GL_COPY_WRITE_BUFFER` first. It may hold vertices or indices
+  later, so it is a buffer of the GPU's like all others. Only Virgl's own staging buffers stay in the guest's memory.
 - **The windows** are put together by the GPU. The guest's graphics card has overlay planes (`kernel/patches/0005`), Android's
   composer finds them by itself, and `composer.cpp` draws the layers.
 - **Android's beat follows the real screen** (`runtime/kernel/beat.cpp`, `kernel/patches/0014`). Android draws by a 60 Hz timer in
