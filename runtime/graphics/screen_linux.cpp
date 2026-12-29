@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /* The test host: Mesa's software drivers, whose pictures go to the caller. */
 #include "runtime/graphics/gallium.hpp"
+#include "runtime/kernel/beat.hpp"
 
+#include "uml_ounce_host.h"
+
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
@@ -16,6 +20,38 @@ pipe_screen *zink_create_screen(sw_winsys *winsys, const struct pipe_screen_conf
 
 namespace ouncarium::graphics {
 namespace {
+
+/* A screen for runtime/kernel/beat.hpp to follow, with OUNCARIUM_REFRESH refreshes a second. It
+ * tells of a picture what the console does, though only when the next one comes. */
+class Refreshes final {
+public:
+	void picture()
+	{
+		if (period_ == 0)
+			return;
+		const auto now = ounce_monotonic_ns();
+		constexpr unsigned long long taking = 1'000'000, step = 1'000'000;
+		if (pictures_ != 0) {
+			if (now < seen_ + step)
+				return;
+			const auto off = seen_ * 7 % step;
+			beat::reading(counter, pictures_ - 2, seen_ - off, seen_ - off);
+			beat::reading(counter, pictures_ - 1, seen_ + step - off, seen_ + step - off);
+		}
+		beat::picture(counter, ++pictures_, now);
+		seen_ = static_cast<unsigned long long>(
+			(std::floor(static_cast<double>(now + taking) / period_) + 1) * period_);
+	}
+
+private:
+	static constexpr std::uint32_t counter = 1;
+	const double period_ = [] {
+		const char *const rate = std::getenv("OUNCARIUM_REFRESH");
+		return rate == nullptr ? 0 : 1e9 / std::atof(rate);
+	}();
+	std::uint64_t pictures_{};
+	unsigned long long seen_{};
+};
 
 class Memory final : public Window {
 public:
@@ -40,12 +76,14 @@ public:
 			pixels, mapping->stride, width, height);
 		pipe.texture_unmap(&pipe, mapping);
 		show_({width, height, stride, pixels_.data()});
+		refreshes_.picture();
 		return true;
 	}
 
 private:
 	ShowPicture show_;
 	std::vector<std::byte> pixels_;
+	Refreshes refreshes_;
 };
 
 ShowPicture usual_show;

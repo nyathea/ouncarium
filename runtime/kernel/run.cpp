@@ -154,6 +154,7 @@ const Import imports[] = {
 	SERVICE(ounce_watch_tasks),
 	SERVICE(ounce_ran_code),
 	SERVICE(ounce_random),
+	SERVICE(ounce_screen_step),
 	SERVICE(ounce_read),
 	SERVICE(ounce_realtime_ns),
 	SERVICE(ounce_size),

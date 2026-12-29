@@ -8,6 +8,9 @@
 
 #define VK_USE_PLATFORM_VI_NN
 #include "runtime/graphics/gallium.hpp"
+#include "runtime/kernel/beat.hpp"
+
+#include "uml_ounce_host.h"
 
 #include "kopper_interface.h"
 #include <vulkan/vulkan.h>
@@ -25,6 +28,41 @@ std::uint32_t nvkmd_nvgpu_native_release_default_platform(void);
 struct sw_winsys;
 pipe_screen *zink_create_screen(sw_winsys *winsys, const struct pipe_screen_config *config);
 bool zink_kopper_check(pipe_resource *resource);
+
+/* libounce's, which the driver calls. The linker puts ours in between (--wrap). */
+Result __real_vi2PresentLayer(Vi2Layer *layer, u8 slot, u32 image, const Vi2PresentOptions *options,
+	const Vi2Dependency *producer, u64 *slots, Vi2Dependency *release);
+Result __real_gsvSyncReadCounter(GsvSync *sync, u32 counter, u64 *value, u8 *mode);
+
+/* Each picture for the console comes through here. `release` says when it has left the screen:
+ * the counter's number, inverted, and its value then. */
+Result __wrap_vi2PresentLayer(Vi2Layer *layer, u8 slot, u32 image, const Vi2PresentOptions *options,
+	const Vi2Dependency *producer, u64 *slots, Vi2Dependency *release)
+{
+	const auto now = ounce_monotonic_ns();
+	const Result result = __real_vi2PresentLayer(layer, slot, image, options, producer, slots,
+		release);
+	if (R_SUCCEEDED(result) && release != nullptr) {
+		std::uint32_t inverted{};
+		std::uint64_t end{};
+		std::memcpy(&inverted, release->data, sizeof(inverted));
+		std::memcpy(&end, release->data + 8, sizeof(end));
+		if (inverted != 0)
+			ouncarium::beat::picture(~inverted, end, now);
+	}
+	return result;
+}
+
+Result __wrap_gsvSyncReadCounter(GsvSync *sync, u32 counter, u64 *value, u8 *mode)
+{
+	if (value == nullptr || !ouncarium::beat::waits_for(counter))
+		return __real_gsvSyncReadCounter(sync, counter, value, mode);
+	const auto before = ounce_monotonic_ns();
+	const Result result = __real_gsvSyncReadCounter(sync, counter, value, mode);
+	if (R_SUCCEEDED(result))
+		ouncarium::beat::reading(counter, *value, before, ounce_monotonic_ns());
+	return result;
+}
 }
 
 namespace ouncarium::graphics {

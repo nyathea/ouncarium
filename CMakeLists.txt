@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.25)
 project(ouncarium LANGUAGES C CXX ASM)
 
 # The day of the build: 20261228.0 for a release, 20261228-test1 before it.
-set(OUNCARIUM_VERSION 20261228-test9)
+set(OUNCARIUM_VERSION 20261228-test10)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -306,6 +306,7 @@ add_library(kernel_runtime STATIC
     runtime/graphics/blank.cpp
     runtime/graphics/check.cpp
     runtime/jit_cache.cpp
+    runtime/kernel/beat.cpp
     runtime/kernel/image.cpp
     runtime/kernel/limits.cpp
     runtime/kernel/run.cpp
@@ -354,7 +355,7 @@ add_library(graphics STATIC
     runtime/graphics/virgl.cpp
     runtime/graphics/virgl_capabilities.cpp
 )
-target_include_directories(graphics PRIVATE ${PROJECT_SOURCE_DIR} ${GEN}/graphics)
+target_include_directories(graphics PRIVATE ${PROJECT_SOURCE_DIR} ${GEN}/graphics ${KERNEL_ABI}/host)
 target_compile_options(graphics PRIVATE ${_mesa_flags} -Wall -Wextra)
 
 # The guest's Vulkan programs, with virglrenderer's receiver (tools/build-venus.sh).
@@ -472,7 +473,8 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
         COMMAND
             ${DEVKITA64}/bin/aarch64-none-elf-g++ -specs=${LIBOUNCE}/switch.specs
             -mcpu=cortex-a78c+crypto -mtp=soft -fPIE -Wl,-Map,${PROGRAM}.map
-            -Wl,--wrap=pthread_create -Wl,--wrap=fcntl -Wl,--wrap=abort -Wl,--no-warn-rwx-segments
+            -Wl,--wrap=pthread_create -Wl,--wrap=fcntl -Wl,--wrap=abort
+            -Wl,--wrap=vi2PresentLayer -Wl,--wrap=gsvSyncReadCounter -Wl,--no-warn-rwx-segments
             $<TARGET_OBJECTS:boot> ${_heap} -Wl,--start-group ${_library_files} ${_archives} -Wl,--end-group
             -L${DEVKITPRO}/portlibs/switch2/lib -L${DEVKITPRO}/portlibs/switch/lib -L${LIBOUNCE}/lib
             -lcurl -lz -lkaihen -lnx -o ${PROGRAM}.elf

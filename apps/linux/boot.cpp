@@ -20,6 +20,7 @@
 #include "runtime/devices/network.hpp"
 #include "runtime/devices/socket.hpp"
 #include "runtime/kernel/app_code.hpp"
+#include "runtime/kernel/beat.hpp"
 #include "runtime/kernel/image.hpp"
 #include "runtime/kernel/run.hpp"
 #include "uml_ounce_host.h"
@@ -341,6 +342,8 @@ int main(int argc, char **argv)
 					static_cast<double>(use.ahead - before.ahead) / 1e6,
 					use.seconds - before.seconds);
 				before = use;
+				if (const auto beat = ouncarium::beat::describe(); !beat.empty())
+					std::fprintf(stderr, "%s", beat.c_str());
 			}
 		}}.detach();
 	const int status = ouncarium::run_kernel(image.entry(block_address),

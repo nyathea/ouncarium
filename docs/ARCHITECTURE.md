@@ -142,6 +142,12 @@ Virgl is Mesa's own driver interface, Gallium, sent through a queue. virglrender
 
 - **The windows** are put together by the GPU. The guest's graphics card has overlay planes (`kernel/patches/0005`), Android's
   composer finds them by itself, and `composer.cpp` draws the layers.
+- **Android's beat follows the real screen** (`runtime/kernel/beat.cpp`, `kernel/patches/0014`). Android draws by a 60 Hz timer in
+  Linux. The console has no signal for its refresh (`vi` hangs in an application, VI2 has none), but a counter says when a
+  picture has left the screen, and that is at a refresh. The driver reads it about each millisecond; `screen_horizon.cpp`
+  gets those readings through the linker's `--wrap`. Each tick of Linux's timer then moves by up to 0.1 ms. How far the
+  beat is ahead gets less until a picture comes too late for its refresh. The log's `screen:` lines have what came of it; the
+  first 250 pictures are without it, to compare.
 - **One GPU session.** Horizon gives a program one at a time, so libounce's framebuffer is closed before the GPU opens. From then
   on the text screen is a picture that the renderer puts over the guest's.
 - **What Zink needed for OunceVK's finished library** is in `patches/mesa/0002`: device functions are looked up through

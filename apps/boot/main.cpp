@@ -35,6 +35,7 @@
 #include "runtime/graphics/check.hpp"
 #include "runtime/graphics/renderer.hpp"
 #include "runtime/kernel/app_code.hpp"
+#include "runtime/kernel/beat.hpp"
 #include "runtime/kernel/image.hpp"
 #include "runtime/kernel/lending.hpp"
 #include "runtime/kernel/run.hpp"
@@ -1443,6 +1444,7 @@ void run(const Choice &chosen)
 					log_file.add(use.describe());
 				else
 					(void)use.describe();
+				log_file.add(ouncarium::beat::describe());
 				if (graphics_card != nullptr)
 					if (auto text = graphics_card->describe_vulkan(); text != vulkan_use) {
 						log_file.add(text + "\n");

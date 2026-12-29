@@ -130,6 +130,10 @@ void ounce_device_notify(unsigned int index, unsigned int queue);
 /* The device uses no memory of the guest's after this. */
 void ounce_device_reset(unsigned int index);
 
+/* The graphics card's timer says in `until` nanoseconds that a picture was shown. By how many
+ * it should come later, to keep step with the real screen; less than 0 for earlier. */
+long long ounce_screen_step(long long until);
+
 /* RAM that Linux lends to the program outside, by its distance from the start of the kernel's
  * image, in whole 4 MiB. */
 struct ounce_loan {

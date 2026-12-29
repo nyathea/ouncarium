@@ -1,0 +1,52 @@
+drm/virtio: let the timer for pictures follow the host's screen
+
+The card has no vertical blank, so a timer stands in for it. It ran on its own, and a picture
+that came just after the real screen's refresh was seen one later. The host knows when its
+screen shows a picture (runtime/kernel/beat.cpp) and moves each tick by up to 0.1 ms.
+
+--- a/drivers/gpu/drm/virtio/virtgpu_display.c
++++ b/drivers/gpu/drm/virtio/virtgpu_display.c
+@@ -37,6 +37,7 @@
+ #include <drm/drm_vblank_helper.h>
+ 
+ #include "virtgpu_drv.h"
++#include "../../../../arch/um/os-Ounce/host/uml_ounce_host.h"
+ 
+ #define XRES_MIN    32
+ #define YRES_MIN    32
+@@ -155,12 +156,35 @@ static void virtio_gpu_crtc_atomic_flush(struct drm_crtc *crtc,
+ 	drm_crtc_vblank_atomic_flush(crtc, state);
+ }
+ 
++/*
++ * The timer's next tick is planned when this runs. The host has a real screen,
++ * and says by how much that tick should move so that the two keep step. The
++ * steps are far smaller than a frame, so the count of vblanks is not affected.
++ */
++static bool virtio_gpu_crtc_handle_vblank_timeout(struct drm_crtc *crtc)
++{
++	struct drm_vblank_crtc_timer *vtimer =
++		&drm_crtc_vblank_crtc(crtc)->vblank_timer;
++	bool handled = drm_crtc_handle_vblank(crtc);
++
++	scoped_guard(spinlock_irqsave, &vtimer->interval_lock) {
++		struct hrtimer *timer = &vtimer->timer;
++
++		/* Stopped, or started again meanwhile: then it is not ours. */
++		if (vtimer->interval && !hrtimer_is_queued(timer))
++			hrtimer_add_expires_ns(timer, ounce_screen_step(
++				ktime_to_ns(hrtimer_expires_remaining(timer))));
++	}
++	return handled;
++}
++
+ static const struct drm_crtc_helper_funcs virtio_gpu_crtc_helper_funcs = {
+ 	.mode_set_nofb = virtio_gpu_crtc_mode_set_nofb,
+ 	.atomic_check  = virtio_gpu_crtc_atomic_check,
+ 	.atomic_flush  = virtio_gpu_crtc_atomic_flush,
+ 	.atomic_enable = virtio_gpu_crtc_atomic_enable,
+ 	.atomic_disable = virtio_gpu_crtc_atomic_disable,
++	.handle_vblank_timeout = virtio_gpu_crtc_handle_vblank_timeout,
+ };
+ 
+ static void virtio_gpu_enc_mode_set(struct drm_encoder *encoder,
