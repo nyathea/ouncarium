@@ -72,7 +72,8 @@ struct Own final {
 	std::uint32_t sum;
 };
 constexpr char own_magic[4] = {'A', 'P', 'P', 'S'};
-constexpr std::uint32_t own_version = 2;
+/* 3: the host's own store-exclusive. */
+constexpr std::uint32_t own_version = 3;
 
 [[nodiscard]] std::uint64_t digest_of(std::span<const std::byte, page> of)
 {

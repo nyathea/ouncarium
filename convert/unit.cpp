@@ -894,10 +894,13 @@ bool Writer::write_atomic()
 	return true;
 }
 
-/* A load notes the host address and the value, as both engines do, and the store is one
- * compare-and-swap of that value. So a pair may be cut anywhere. The value may have changed and
- * come back since the load, as that of a lock does. A store-exclusive would fail then. This one
- * does not, so it is always an acquire: nothing that the lock guards was read before it. */
+/* The host's own, as in both engines. The code between them only loads, and stores to other
+ * lines, so the host's monitor stays as the load left it. When the host refuses a store, the
+ * guest is told so and does the pair again. The load notes the host address and the value, too:
+ * after many refusals in a row the store is one compare-and-swap of that value, for a pair whose
+ * monitor is lost at every try. That is not for every day. The value may have been away and be
+ * back, which a store-exclusive sees and this does not: a list without locks breaks by it. It is
+ * always an acquire: nothing that a lock guards was read before it. */
 bool Writer::write_exclusive()
 {
 	const auto what = exclusive_of(word_);
@@ -917,7 +920,8 @@ bool Writer::write_exclusive()
 		word(store_x(host, t0, UML_GADGET_CPU_EXCLUSIVE_VALUE));
 		return true;
 	}
-	const auto failed = code_.new_label();
+	const auto failed = code_.new_label(), refused = code_.new_label(),
+		impatient = code_.new_label();
 	word(load_x(t0, r31, slot_cpu));
 	word(load_x(t1, t0, UML_GADGET_CPU_EXCLUSIVE_KEY));
 	word(store_x(r31, t0, UML_GADGET_CPU_EXCLUSIVE_KEY));
@@ -925,6 +929,21 @@ bool Writer::write_exclusive()
 	/* The interpreter's mark is no part of the address. */
 	word(take_bits(t1, t1, 0, UML_GADGET_EXCLUSIVE_KEY_REENTERED_BIT));
 	code_.branch_not_zero(t1, failed);
+	if (homeless_rt)
+		load_guest(t0, rt);
+	word((word_ & 0xc0008000U) | 0x08007c00U | t1 << 16 | t2 << 5 | (homeless_rt ? t0 : rt));
+	if (homeless_rt)
+		word(load_x(t0, r31, slot_cpu));
+	code_.branch_not_zero(t1, refused);
+	word(store_w(r31, t0, UML_GADGET_CPU_EXCLUSIVE_LOSSES));
+	code_.branch(failed);
+	code_.here(refused);
+	word(load_w(t1, t0, UML_GADGET_CPU_EXCLUSIVE_LOSSES));
+	code_.branch_bit(t1, UML_GADGET_EXCLUSIVE_PATIENCE_BIT, true, impatient);
+	word(add_number(t1, t1, 1));
+	word(store_w(t1, t0, UML_GADGET_CPU_EXCLUSIVE_LOSSES));
+	code_.branch(failed);
+	code_.here(impatient);
 	word(load_x(t1, t0, UML_GADGET_CPU_EXCLUSIVE_VALUE));
 	if (homeless_rt)
 		load_guest(t0, rt);

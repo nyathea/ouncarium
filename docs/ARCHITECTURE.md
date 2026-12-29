@@ -56,9 +56,11 @@ There are three ways to run guest code, and `host/port/tiered_engine.cpp` choose
 - **When one of them cannot go on**, for want of memory for example, the program does not end: the interpreter does what the
   JIT could not, and tries its own work again for 10 s, while the code of apps goes. The log has the reason: `engine: the JIT could not go on at …`
   (patch 0015). If the program ends after all, Linux adds which one it was and in which library.
-- **Exclusive loads and stores** (`LDXR`, `STXR`) work on the value: the load keeps the address and what it read, the store is
-  one compare-and-swap (patch 0011). Upstream's JIT stops all other CPUs for each pair that does not fit into one unit, which
-  took up to 30 µs with six busy threads.
+- **Exclusive loads and stores** (`LDXR`, `STXR`) are the host's own, also when other code runs between the two (patches 0011
+  and 0016). If the host refuses a store, the guest does the pair again. Comparing the value instead is wrong: it does not see
+  that the value was away and is back, and the lists without locks in Unity's games lose elements by that. Only after 65,536
+  refusals in a row does the value decide, which the log counts. Upstream's JIT stops all other CPUs for each pair that does
+  not fit into one unit, which took up to 30 µs with six busy threads.
 - **Address tables.** Each guest CPU keeps the tables of the four programs that ran last, 512 KiB each, and the interpreter, the
   JIT and the code made ahead of time share them (patch 0012). A kept table catches up with what has changed in its program's
   memory when that program runs again.

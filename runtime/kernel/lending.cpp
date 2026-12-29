@@ -106,6 +106,16 @@ void trim(State &all, std::size_t keep, std::size_t not_this = none)
 		wake_linux(all);
 }
 
+/* Asks for more than `bytes`: a program that loads wants the next soon. */
+void ask(State &all, std::size_t bytes, std::size_t least)
+{
+	const std::size_t more = std::clamp(all.lent / 2 / piece * piece, 4 * piece, 16 * piece);
+	all.requests.push_back({.start = 0, .bytes = std::max(more, bytes), .least = least,
+		.back = 0});
+	++all.open;
+	wake_linux(all);
+}
+
 bool has(const State &all, std::size_t bytes, bool one_block)
 {
 	std::size_t pieces = 0;
@@ -151,15 +161,9 @@ bool prepare(std::size_t bytes, bool one_block)
 		    (all.refused_at != 0 && ounce_monotonic_ns() - all.refused_at < pause_ns))
 			return false;
 		if (all.open == 0) {
-			/* More than this one needs: a program that loads wants the next soon. */
-			const std::size_t more = std::clamp(all.lent / 2 / piece * piece, 4 * piece, 16 * piece);
 			const std::size_t least = one_block ? up(bytes, piece) : piece;
-			const std::size_t rest = one_block || bytes <= all.free_bytes ? least :
-				up(bytes - all.free_bytes, piece);
-			all.requests.push_back({.start = 0, .bytes = std::max(more, rest), .least = least,
-				.back = 0});
-			++all.open;
-			wake_linux(all);
+			ask(all, one_block || bytes <= all.free_bytes ? least :
+				up(bytes - all.free_bytes, piece), least);
 		}
 		if (all.answered.wait_until(lock, deadline) == std::cv_status::timeout &&
 		    !has(all, bytes, one_block)) {
@@ -193,6 +197,13 @@ std::byte *take(std::size_t bytes) noexcept
 		all.free.emplace(start + bytes, room - bytes);
 	all.free_bytes -= bytes;
 	all.used.emplace(start, bytes);
+	/* The last block of the usual size is gone. Linux may take seconds to clear the next while
+	 * it writes much to the disk, so it begins now, and not when a picture waits for it. */
+	if (all.most_kept != 0 && all.open == 0 && !all.stopped && all.interrupt[1] >= 0 &&
+	    all.lent + usual_block <= all.area &&
+	    (all.refused_at == 0 || ounce_monotonic_ns() - all.refused_at >= pause_ns) &&
+	    !has(all, usual_block, true))
+		ask(all, usual_block, usual_block);
 	return all.ram.data() + start;
 }
 

@@ -334,6 +334,8 @@ private:
 		std::size_t &executed)
 	{
 		ouncarium::count(ouncarium::Count::dispatches);
+		if (cpu.exclusive_losses >> exclusive_patience_bit != 0)
+			ouncarium::count(ouncarium::Count::impatient);
 		const auto code = busy_.find(cpu.pc, generation);
 		const bool compiled = wants_jit(code);
 		const bool from_jit = compiled_;

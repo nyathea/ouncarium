@@ -34,6 +34,7 @@ enum class Count : std::uint8_t {
 	tables_kept, /* changes to another program whose table of addresses was still there */
 	tables_new,  /* and to one that has to fill it again */
 	thrown_away, /* all of the JIT's code on one CPU, for want of room */
+	impatient,   /* returns to the engine while store-exclusives go by the value */
 	count,
 };
 

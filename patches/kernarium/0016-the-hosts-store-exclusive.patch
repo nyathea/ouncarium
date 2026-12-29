@@ -1,0 +1,411 @@
+The host's own store-exclusive. Patch 0011 made each one a compare-and-swap of the value that
+the load had read. That does not see that the value was away and is back, and lists without
+locks rely on a store-exclusive to see it: one that takes an element while others take and put
+back the same lost elements and ended in a ring, on six CPUs within a moment. Unity's games
+have such lists. Now the store is the host's STXR in the JIT, the interpreter and the converted
+code. When the host refuses it, the guest does the pair again. The value is only compared after
+65536 refusals in a row, for a pair whose monitor the engine itself would lose at every try.
+
+diff --git a/darwin/cpu/arm64/aot/aot_entry_loop.hpp b/darwin/cpu/arm64/aot/aot_entry_loop.hpp
+index 461ba2ce0..9448a1379 100644
+--- a/darwin/cpu/arm64/aot/aot_entry_loop.hpp
++++ b/darwin/cpu/arm64/aot/aot_entry_loop.hpp
+@@ -179,7 +179,7 @@ public:
+ 		for (;;) {
+ 			/* An open exclusive monitor of the JIT's old kind (in
+ 			 * exclusive_size) is the engine's to complete; one with its value
+-			 * and exclusive_key is anyone's, as every store compares the value
++			 * and exclusive_key is anyone's, as every store is the host's own
+ 			 * (ouncarium). The engine's as well is the rest of a sequence that
+ 			 * the JIT's reservation bound has just cut (`cleared`): it is
+ 			 * charged as the engine charges it, which the sequence's
+diff --git a/darwin/cpu/arm64/cpu_state.hpp b/darwin/cpu/arm64/cpu_state.hpp
+index 73ee6451c..d4f4d08f8 100644
+--- a/darwin/cpu/arm64/cpu_state.hpp
++++ b/darwin/cpu/arm64/cpu_state.hpp
+@@ -98,6 +98,8 @@ struct alignas(16) VectorRegister final {
+ 	std::array<std::byte, 16> bytes{};
+ };
+ 
++inline constexpr unsigned exclusive_patience_bit = 16;
++
+ struct CpuState final {
+ 	std::array<std::uint64_t, 31> registers{};
+ 	std::uint64_t sp{};
+@@ -122,6 +124,12 @@ struct CpuState final {
+ 	std::uint64_t exclusive_value2{};
+ 	std::uint64_t exclusive_version{};
+ 	std::uint8_t exclusive_size{};
++	/* ouncarium: how many store-exclusives in a row the host refused, up to
++	 * 1 << exclusive_patience_bit. Only then is one done on the recorded value,
++	 * which does not see that the value was away and came back: a list without
++	 * locks breaks by that. It is for a pair whose monitor the engine itself
++	 * loses at every try. In what was padding, so no offset moves. */
++	std::uint32_t exclusive_losses{};
+ 	/* The native task image places its PACGA key immediately before V0.
+ 	 * The pointer stays valid after FP materialization until guest exit. */
+ 	const std::byte *deferred_vectors{};
+diff --git a/darwin/cpu/arm64/gadgets/engine/exclusive.inc b/darwin/cpu/arm64/gadgets/engine/exclusive.inc
+index 2d71ac7bc..575a64126 100644
+--- a/darwin/cpu/arm64/gadgets/engine/exclusive.inc
++++ b/darwin/cpu/arm64/gadgets/engine/exclusive.inc
+@@ -122,7 +122,13 @@
+ /* The entry of a store's shared completion routine for a host store-exclusive
+  * that failed: x7 the host address, x15 (x16) the value, w14 the failure.
+  * Unless the record is marked, the failure stands; otherwise it continues
+- * at the routine's comparison, label 3, with the record in x9. */
++ * at the routine's comparison, label 3, with the record in x9.
++ *
++ * ouncarium: that is for pairs. For one word the failure stands, marked or not,
++ * and the guest does the pair again, as the recorded value may have been away
++ * and be back: a list without locks breaks when that store is made. Only after
++ * 1 << UML_GADGET_EXCLUSIVE_PATIENCE_BIT failures in a row is the value
++ * compared, for a pair whose monitor the engine loses at every try. */
+ .macro exclusive_store_lost entry
+ \entry:
+ 	ldr x9, [_vcpu, #UML_GADGET_CPU_EXCLUSIVE_KEY]
+@@ -130,12 +136,22 @@
+ 	br x13
+ .endm
+ 
++.macro exclusive_store_refused entry
++\entry:
++	ldr w9, [_vcpu, #UML_GADGET_CPU_EXCLUSIVE_LOSSES]
++	tbnz w9, #UML_GADGET_EXCLUSIVE_PATIENCE_BIT, 4f
++	add w9, w9, #1
++	str w9, [_vcpu, #UML_GADGET_CPU_EXCLUSIVE_LOSSES]
++	br x13
++.endm
++
+ /* The store's shared completion routine for one width and ordering: x7 guest
+  * address, x15 the value to store, x13 where the gadget continues with the
+  * status in x14. `cas_instruction` is the CAS of the width and ordering.
+- * `lost` is its entry for a failed host store-exclusive. */
+-.macro exclusive_store_complete entry, lost, cas_instruction, host_register, fault
+-	exclusive_store_lost \lost
++ * `lost` is its entry for a failed host store-exclusive, `store_instruction`,
++ * which a store whose probe missed still has to try. */
++.macro exclusive_store_complete entry, lost, store_instruction, cas_instruction, host_register, fault
++	exclusive_store_refused \lost
+ \entry:
+ 	stp x1, x2, [sp, #-32]!
+ 	stp x15, x13, [sp, #16]
+@@ -149,8 +165,12 @@
+ 	b \fault
+ 1:
+ 	mov x7, x0
++	\store_instruction w14, \host_register\()15, [x7]
++	cbnz w14, \lost
++	str wzr, [_vcpu, #UML_GADGET_CPU_EXCLUSIVE_LOSSES]
++	br x13
++4:
+ 	ldr x9, [_vcpu, #UML_GADGET_CPU_EXCLUSIVE_KEY]
+-3:
+ 	and x9, x9, #~(1 << UML_GADGET_EXCLUSIVE_KEY_REENTERED_BIT)
+ 	cmp x9, x7
+ 	b.ne 2f
+diff --git a/darwin/cpu/arm64/gadgets/engine/system_atomic.inc b/darwin/cpu/arm64/gadgets/engine/system_atomic.inc
+index bf7f34ad3..5e2781434 100644
+--- a/darwin/cpu/arm64/gadgets/engine/system_atomic.inc
++++ b/darwin/cpu/arm64/gadgets/engine/system_atomic.inc
+@@ -1426,8 +1426,9 @@ compare_swap_pair_sizes acquire_release, caspal, caspal
+  * mechanism, so no gadget after it moved. */
+ #include "exclusive.inc"
+ 
+-.set Lexcl_footprint, 11936
+-.set Lexcl_footprint_twin, 12192
++/* ouncarium: 512 bytes more, so what follows keeps its alignment. */
++.set Lexcl_footprint, 12448
++.set Lexcl_footprint_twin, 12704
+ 
+ 	.p2align 4
+ EXCL(group):
+@@ -1492,6 +1493,7 @@ gadget exclusive_store_\name
+ 	exclusive_translate EXCL(store_miss_)\name
+ 	\instruction w14, \host_register\()15, [x7]
+ 	cbnz w14, EXCL(store_lost_)\name
++	str wzr, [_vcpu, #UML_GADGET_CPU_EXCLUSIVE_LOSSES]
+ EXCL(store_done_)\name:
+ 	exclusive_record_clear
+ 	.if !\discard_status
+@@ -1639,18 +1641,18 @@ exclusive_pair_store_sizes release, stlxp, stlxp
+ 	.p2align 4
+ 	exclusive_load_miss EXCL(load_miss), uml_arm64_gadget_memory_fault_indexed
+ 
+-.macro exclusive_store_completes order, byte_cas, half_cas, word_cas, double_cas
+-	exclusive_store_complete EXCL(store_complete_)\order\()_b, EXCL(store_lost_)\order\()_b, \byte_cas, w, uml_arm64_gadget_memory_fault_indexed
+-	exclusive_store_complete EXCL(store_complete_)\order\()_h, EXCL(store_lost_)\order\()_h, \half_cas, w, uml_arm64_gadget_memory_fault_indexed
+-	exclusive_store_complete EXCL(store_complete_)\order\()_w, EXCL(store_lost_)\order\()_w, \word_cas, w, uml_arm64_gadget_memory_fault_indexed
+-	exclusive_store_complete EXCL(store_complete_)\order\()_x, EXCL(store_lost_)\order\()_x, \double_cas, x, uml_arm64_gadget_memory_fault_indexed
++.macro exclusive_store_completes order, byte_store, half_store, word_store, byte_cas, half_cas, word_cas, double_cas
++	exclusive_store_complete EXCL(store_complete_)\order\()_b, EXCL(store_lost_)\order\()_b, \byte_store, \byte_cas, w, uml_arm64_gadget_memory_fault_indexed
++	exclusive_store_complete EXCL(store_complete_)\order\()_h, EXCL(store_lost_)\order\()_h, \half_store, \half_cas, w, uml_arm64_gadget_memory_fault_indexed
++	exclusive_store_complete EXCL(store_complete_)\order\()_w, EXCL(store_lost_)\order\()_w, \word_store, \word_cas, w, uml_arm64_gadget_memory_fault_indexed
++	exclusive_store_complete EXCL(store_complete_)\order\()_x, EXCL(store_lost_)\order\()_x, \word_store, \double_cas, x, uml_arm64_gadget_memory_fault_indexed
+ .endm
+ 
+ /* ouncarium: with acquire for STXR too. The value may have changed and come back
+  * since the load, as that of a lock does, so what was read since then is not to be
+  * from before this. */
+-exclusive_store_completes relaxed, casab, casah, casa, casa
+-exclusive_store_completes release, casalb, casalh, casal, casal
++exclusive_store_completes relaxed, stxrb, stxrh, stxr, casab, casah, casa, casa
++exclusive_store_completes release, stlxrb, stlxrh, stlxr, casalb, casalh, casal, casal
+ 
+ .purgem exclusive_store_completes
+ 
+diff --git a/darwin/cpu/arm64/jit/jit_semantic_reservation.cpp b/darwin/cpu/arm64/jit/jit_semantic_reservation.cpp
+index f877513de..70cfbe12f 100644
+--- a/darwin/cpu/arm64/jit/jit_semantic_reservation.cpp
++++ b/darwin/cpu/arm64/jit/jit_semantic_reservation.cpp
+@@ -305,6 +305,57 @@ template<typename Result>
+ 	return AtomicStoreResult::stored;
+ }
+ 
++namespace {
++
++/* The host's own exclusives, for a pair that is cut into two calls. Between them runs what
++ * leaves the host's monitor alone, or the store is refused. */
++void host_load_exclusive(const std::byte *pointer, std::size_t size, bool pair,
++	std::uint64_t &value, std::uint64_t &value2) noexcept
++{
++	value2 = 0;
++	if (pair && size == 16U)
++		__asm__ volatile("ldaxp %0, %1, [%2]" : "=&r"(value), "=&r"(value2)
++			: "r"(pointer) : "memory");
++	else if (pair)
++		__asm__ volatile("ldaxp %w0, %w1, [%2]" : "=&r"(value), "=&r"(value2)
++			: "r"(pointer) : "memory");
++	else if (size == 8U)
++		__asm__ volatile("ldaxr %0, [%1]" : "=r"(value) : "r"(pointer) : "memory");
++	else if (size == 4U)
++		__asm__ volatile("ldaxr %w0, [%1]" : "=r"(value) : "r"(pointer) : "memory");
++	else if (size == 2U)
++		__asm__ volatile("ldaxrh %w0, [%1]" : "=r"(value) : "r"(pointer) : "memory");
++	else
++		__asm__ volatile("ldaxrb %w0, [%1]" : "=r"(value) : "r"(pointer) : "memory");
++}
++
++[[nodiscard]] bool host_store_exclusive(std::byte *pointer, std::size_t size, bool pair,
++	std::uint64_t value, std::uint64_t value2) noexcept
++{
++	std::uint32_t refused = 1;
++	if (pair && size == 16U)
++		__asm__ volatile("stlxp %w0, %1, %2, [%3]" : "=&r"(refused)
++			: "r"(value), "r"(value2), "r"(pointer) : "memory");
++	else if (pair)
++		__asm__ volatile("stlxp %w0, %w1, %w2, [%3]" : "=&r"(refused)
++			: "r"(value), "r"(value2), "r"(pointer) : "memory");
++	else if (size == 8U)
++		__asm__ volatile("stlxr %w0, %1, [%2]" : "=&r"(refused)
++			: "r"(value), "r"(pointer) : "memory");
++	else if (size == 4U)
++		__asm__ volatile("stlxr %w0, %w1, [%2]" : "=&r"(refused)
++			: "r"(value), "r"(pointer) : "memory");
++	else if (size == 2U)
++		__asm__ volatile("stlxrh %w0, %w1, [%2]" : "=&r"(refused)
++			: "r"(value), "r"(pointer) : "memory");
++	else
++		__asm__ volatile("stlxrb %w0, %w1, [%2]" : "=&r"(refused)
++			: "r"(value), "r"(pointer) : "memory");
++	return refused == 0U;
++}
++
++} // namespace
++
+ std::optional<RunResult> exclusive_on_the_value(CpuState &cpu,
+ 	GuestMemory &memory, std::uint32_t instruction) noexcept
+ {
+@@ -315,7 +366,6 @@ std::optional<RunResult> exclusive_on_the_value(CpuState &cpu,
+ 	const unsigned second = (instruction >> 10) & 31U;
+ 	const unsigned base = (instruction >> 5) & 31U;
+ 	const unsigned first = instruction & 31U;
+-	const bool ordered = (instruction & 0x8000U) != 0U;
+ 	if ((instruction & 0x3f80'0000U) != 0x0800'0000U ||
+ 	    (pair ? size_code < 2U || (load && first == second) : second != 31U) ||
+ 	    (load && status != 31U) ||
+@@ -333,26 +383,12 @@ std::optional<RunResult> exclusive_on_the_value(CpuState &cpu,
+ 	const auto pc = cpu.pc;
+ 	const auto host = reinterpret_cast<std::uintptr_t>(pointer);
+ 	constexpr auto order = std::memory_order_seq_cst;
+-	/* A pair of words is one doubleword to the host. */
++	/* A pair of words is one doubleword to the host's compare-and-swap. */
+ 	const bool words = pair && size == 8U;
+ 	if (load) {
+ 		std::uint64_t value = 0;
+ 		std::uint64_t value2 = 0;
+-		switch (size) {
+-		case 1: value = atomic_load_at<std::uint8_t>(pointer, order); break;
+-		case 2: value = atomic_load_at<std::uint16_t>(pointer, order); break;
+-		case 4: value = atomic_load_at<std::uint32_t>(pointer, order); break;
+-		case 8: value = atomic_load_at<std::uint64_t>(pointer, order); break;
+-		default:
+-			atomic_load_pair_128_at(pointer, value, value2);
+-			if (ordered)
+-				std::atomic_thread_fence(std::memory_order_acquire);
+-			break;
+-		}
+-		if (words) {
+-			value2 = value >> 32;
+-			value &= 0xffff'ffffU;
+-		}
++		host_load_exclusive(pointer, size, pair, value, value2);
+ 		cpu.write_register(first, value, false);
+ 		if (pair)
+ 			cpu.write_register(second, value2, false);
+@@ -365,10 +401,18 @@ std::optional<RunResult> exclusive_on_the_value(CpuState &cpu,
+ 		bool stored = cpu.exclusive_size == 0U && cpu.exclusive_key == host;
+ 		cpu.exclusive_key = 0;
+ 		cpu.exclusive_size = 0;
+-		if (stored) {
++		/* Pairs mostly hold a count next to the value, so they are safe without the
++		 * monitor, and each try comes here. */
++		const std::uint32_t patience = pair ? 16U : 1U << exclusive_patience_bit;
++		auto value = cpu.read_register(first, false);
++		const auto value2 = pair ? cpu.read_register(second, false) : 0U;
++		if (stored && host_store_exclusive(pointer, size, pair, value, value2)) {
++			cpu.exclusive_losses = 0;
++		} else if (stored && cpu.exclusive_losses < patience) {
++			++cpu.exclusive_losses;
++			stored = false;
++		} else if (stored) {
+ 			auto expected = cpu.exclusive_value;
+-			auto value = cpu.read_register(first, false);
+-			const auto value2 = pair ? cpu.read_register(second, false) : 0U;
+ 			if (words) {
+ 				expected |= cpu.exclusive_value2 << 32;
+ 				value = (value & 0xffff'ffffU) | (value2 << 32);
+diff --git a/darwin/cpu/arm64/jit/v2/v2_exclusive.cpp b/darwin/cpu/arm64/jit/v2/v2_exclusive.cpp
+index fa754f138..bcf818185 100644
+--- a/darwin/cpu/arm64/jit/v2/v2_exclusive.cpp
++++ b/darwin/cpu/arm64/jit/v2/v2_exclusive.cpp
+@@ -30,6 +30,8 @@ constexpr unsigned exclusive_size_offset = offsetof(CpuState, exclusive_size);
+ constexpr unsigned exclusive_key_offset = offsetof(CpuState, exclusive_key);
+ constexpr unsigned exclusive_value_offset = offsetof(CpuState, exclusive_value);
+ constexpr unsigned exclusive_value2_offset = offsetof(CpuState, exclusive_value2);
++constexpr unsigned exclusive_losses_offset = offsetof(CpuState, exclusive_losses);
++static_assert(exclusive_losses_offset % 4U == 0U);
+ constexpr unsigned reservation_cleared = reservation_cleared_offset;
+ static_assert(registers_offset % 8U == 0U && registers_offset + 31U * 8U < 32760U);
+ static_assert(nzcv_offset % 4U == 0U && nzcv_offset < 4U * 4096U);
+@@ -66,6 +68,14 @@ constexpr std::uint32_t clrex = 0xd503'3f5fU;
+ 	return (size << 30U) | 0x08e0'7c00U | (rs << 16U) |
+ 	       (release ? 1U << 15U : 0U) | (rn << 5U) | rt;
+ }
++/* STXR or STLXR of 1 << `size` bytes: x[rt] is stored at [x[rn]], w[rs] is 0 if so. */
++[[nodiscard]] constexpr std::uint32_t store_exclusive(unsigned size, bool release,
++						      unsigned rs, unsigned rn,
++						      unsigned rt) noexcept
++{
++	return (size << 30U) | 0x0800'7c00U | (rs << 16U) |
++	       (release ? 1U << 15U : 0U) | (rn << 5U) | rt;
++}
+ /* STRB wzr, [x[rn], #offset]. */
+ [[nodiscard]] constexpr std::uint32_t store_byte_zero(unsigned rn,
+ 						      unsigned offset) noexcept
+@@ -308,8 +318,29 @@ void lower_exclusive_on_the_value(UnitBuilder &unit, std::uint32_t word,
+ 		unit.emit(encode::eor_shifted_right(t2, t2, t0, 0));
+ 		const auto failed = unit.emit_forward(encode::compare_nonzero(t2),
+ 						      FixupKind::condition19);
++		/* The host's own store-exclusive, on the monitor that the load opened. A
++		 * refusal is the guest's, which tries the pair again. */
++		const bool in_frame = rt != 31U && probe::is_virtual(rt);
++		if (in_frame)
++			unit.load_guest(t1, rt);
++		unit.emit(store_exclusive(size, release, t2, t0, in_frame ? t1 : rt));
++		if (in_frame)
++			unit.emit(encode::load_sp(t1, UML_V2_SLOT_CPU));
++		const auto refused = unit.emit_forward(encode::compare_nonzero(t2),
++						       FixupKind::condition19);
++		unit.emit(encode::store_w(31, t1, exclusive_losses_offset));
++		const auto made = unit.emit_forward(encode::branch, FixupKind::branch26);
++		unit.bind_forward(refused);
++		unit.emit(encode::load_w(t2, t1, exclusive_losses_offset));
++		const auto impatient = unit.emit_forward(
++			encode::test_bit_nonzero(t2, exclusive_patience_bit),
++			FixupKind::test14);
++		unit.emit(encode::add_immediate(t2, t2, 1));
++		unit.emit(encode::store_w(t2, t1, exclusive_losses_offset));
++		const auto counted = unit.emit_forward(encode::branch, FixupKind::branch26);
++		unit.bind_forward(impatient);
+ 		unit.emit(encode::load_x(t1, t1, exclusive_value_offset));
+-		if (rt != 31U && probe::is_virtual(rt)) {
++		if (in_frame) {
+ 			unit.emit(encode::store_sp(t1, UML_V2_SLOT_SPILL));
+ 			unit.load_guest(t2, rt);
+ 			unit.emit(compare_swap(size, release, t1, t0, t2));
+@@ -320,6 +351,8 @@ void lower_exclusive_on_the_value(UnitBuilder &unit, std::uint32_t word,
+ 		}
+ 		unit.emit(encode::eor_shifted_right(t2, t2, t1, 0));
+ 		unit.bind_forward(failed);
++		unit.bind_forward(made);
++		unit.bind_forward(counted);
+ 		/* 64 zeros: bit 6 of their count is one for a store that was made. */
+ 		unit.emit(count_leading_zeros(t2, t2));
+ 		unit.emit(encode::ubfx(t2, t2, 6, 1));
+diff --git a/darwin/cpu/arm64/jit/v2/v2_exclusive.hpp b/darwin/cpu/arm64/jit/v2/v2_exclusive.hpp
+index a90513fd6..b3b8ea182 100644
+--- a/darwin/cpu/arm64/jit/v2/v2_exclusive.hpp
++++ b/darwin/cpu/arm64/jit/v2/v2_exclusive.hpp
+@@ -82,12 +82,14 @@ struct ExclusiveRun final {
+  * Whether `word`, a word is_deferred_exclusive() accepted, runs in its unit:
+  * every load-exclusive, and STXR and STLXR. The load is the host's, and records
+  * in CpuState the host address (exclusive_key) and what it read. The store
+- * clears that record and is one compare-and-swap of the recorded value, if the
+- * address is the recorded one. exclusive_size stays zero: no reservation is
+- * held, so no other vCPU waits and none has its stores tracked. The gadget
+- * engine completes a store in the same way when the host's monitor was lost
+- * (gadgets/engine/exclusive.inc); like it, this does not see that the recorded
+- * value was written again in between.
++ * clears that record and is the host's too, if the address is the recorded one.
++ * exclusive_size stays zero: no reservation is held, so no other vCPU waits and
++ * none has its stores tracked. What the engine does in between are loads and
++ * stores of other lines, which leave the host's monitor alone. Where it is lost
++ * all the same, the guest is told that the store failed and does the pair again.
++ * Only after 1 << exclusive_patience_bit refusals in a row does a compare-and-swap
++ * of the recorded value do it, which cannot see that the value was away and is
++ * back. The gadget engine does the same (gadgets/engine/exclusive.inc).
+  */
+ [[nodiscard]] bool runs_on_the_value(std::uint32_t word) noexcept;
+ 
+diff --git a/darwin/cpu/arm64/layout/assembly_layout.hpp b/darwin/cpu/arm64/layout/assembly_layout.hpp
+index 8b754928d..5fb670671 100644
+--- a/darwin/cpu/arm64/layout/assembly_layout.hpp
++++ b/darwin/cpu/arm64/layout/assembly_layout.hpp
+@@ -38,6 +38,8 @@ static_assert(offsetof(CpuState, exclusive_version) == UML_GADGET_CPU_EXCLUSIVE_
+ static_assert(UML_GADGET_CPU_EXCLUSIVE_VALUE == UML_GADGET_CPU_EXCLUSIVE_KEY + 8);
+ static_assert(UML_GADGET_CPU_EXCLUSIVE_VALUE2 == UML_GADGET_CPU_EXCLUSIVE_KEY + 16);
+ static_assert(offsetof(CpuState, exclusive_size) == UML_GADGET_CPU_EXCLUSIVE_SIZE);
++static_assert(offsetof(CpuState, exclusive_losses) == UML_GADGET_CPU_EXCLUSIVE_LOSSES);
++static_assert(UML_GADGET_EXCLUSIVE_PATIENCE_BIT == exclusive_patience_bit);
+ static_assert(UML_GADGET_EXCLUSIVE_KEY_REENTERED_BIT == exclusive_key_reentered_bit);
+ static_assert(offsetof(CpuState, deferred_vectors) == UML_GADGET_CPU_DEFERRED_VECTORS);
+ static_assert(offsetof(CpuState, deferred_fpcr) == UML_GADGET_CPU_DEFERRED_FPCR);
+diff --git a/darwin/cpu/arm64/layout/assembly_offsets.h b/darwin/cpu/arm64/layout/assembly_offsets.h
+index 2a181991d..88f513629 100644
+--- a/darwin/cpu/arm64/layout/assembly_offsets.h
++++ b/darwin/cpu/arm64/layout/assembly_offsets.h
+@@ -25,6 +25,9 @@
+ #define UML_GADGET_CPU_EXCLUSIVE_VALUE2 832
+ #define UML_GADGET_CPU_EXCLUSIVE_VERSION 840
+ #define UML_GADGET_CPU_EXCLUSIVE_SIZE 848
++#define UML_GADGET_CPU_EXCLUSIVE_LOSSES 852
++/* This bit of exclusive_losses says that the recorded value has to do. */
++#define UML_GADGET_EXCLUSIVE_PATIENCE_BIT 16
+ /* The bit of exclusive_key that marks a gadget engine re-entry. */
+ #define UML_GADGET_EXCLUSIVE_KEY_REENTERED_BIT 63
+ #define UML_GADGET_CPU_DEFERRED_VECTORS 856
+diff --git a/darwin/runtime/guest_entry.hpp b/darwin/runtime/guest_entry.hpp
+index 75ce85aa2..0f679e7dd 100644
+--- a/darwin/runtime/guest_entry.hpp
++++ b/darwin/runtime/guest_entry.hpp
+@@ -21,6 +21,9 @@ namespace uml::runtime {
+ [[gnu::always_inline]] inline void clear_entry_monitor(
+ 	::uml::cpu::arm64::CpuState &cpu) noexcept
+ {
++	/* The host's own monitor as well: another task may have opened it on this
++	 * thread, and the interpreter's store-exclusive asks nothing else. */
++	__asm__ volatile("clrex");
+ 	cpu.exclusive_address = ~std::uint64_t{0};
+ 	cpu.exclusive_key = 0;
+ 	cpu.exclusive_value = 0;
