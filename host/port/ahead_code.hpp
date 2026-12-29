@@ -25,18 +25,26 @@ inline std::atomic<bool> ahead_code_loaded{false};
 [[nodiscard]] std::string load_ahead_code(const char *path,
 	const std::atomic<bool> &stop);
 
-/* The same for the code of an app, beside Android's. */
-[[nodiscard]] std::string add_app_code(const char *path);
-
 /* Fills memory that the program can write, then makes it one that it can run and
  * read. `fill` says whether it did. Returns an address of null, and why, when it
  * cannot be done (host/HOST/ahead_memory.cpp). */
 struct AheadMemory final {
 	const std::byte *code{};
 	std::string failure;
+	std::size_t bytes{};
+	/* The host's own. */
+	void *source{};
+	void *reservation{};
 };
 [[nodiscard]] AheadMemory make_ahead_memory(std::size_t bytes,
 	const std::function<bool(std::span<std::byte>)> &fill);
+/* Nothing runs or reads it any more. */
+void free_ahead_memory(const AheadMemory &memory);
+/* A file in such memory. */
+[[nodiscard]] AheadMemory read_ahead_code(const char *path, const std::atomic<bool> &stop);
+
+/* Whether the calling thread only gets what the guest leaves of the CPUs, or comes before it. */
+void work_behind_guest(bool behind);
 
 /* The file in memory once load_ahead_code() has succeeded. */
 [[nodiscard]] std::span<const std::byte> ahead_code() noexcept;

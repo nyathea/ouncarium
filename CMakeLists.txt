@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.25)
 project(ouncarium LANGUAGES C CXX ASM)
 
 # The day of the build: 20261228.0 for a release, 20261228-test1 before it.
-set(OUNCARIUM_VERSION 20261228-test8)
+set(OUNCARIUM_VERSION 20261228-test9)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -268,6 +268,26 @@ endif()
 add_library(engine_host STATIC host/port/host_cpu.cpp host/port/clock.cpp ${_host_sources})
 target_link_libraries(engine_host PUBLIC engine_config)
 
+# --- code of apps made ahead of time ------------------------------------------
+
+add_custom_command(
+    OUTPUT ${GEN}/convert/a64_table.inc
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${GEN}/convert
+    COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tools/make-a64-table.py
+        ${KERNARIUM} ${GEN}/convert/a64_table.inc
+    DEPENDS ${PROJECT_SOURCE_DIR}/tools/make-a64-table.py
+    COMMENT "Generating the table of arm64's instructions"
+)
+add_library(convert STATIC
+    convert/assembler.cpp convert/decode.cpp convert/library.cpp convert/plan.cpp
+    convert/unit.cpp ${GEN}/convert/a64_table.inc
+)
+target_include_directories(convert PUBLIC ${PROJECT_SOURCE_DIR} PRIVATE ${GEN}/convert)
+target_link_libraries(convert PUBLIC engine_host)
+# decode.cpp has the compiler sort that table.
+set_source_files_properties(convert/decode.cpp PROPERTIES COMPILE_OPTIONS
+    "$<IF:$<CXX_COMPILER_ID:GNU>,-fconstexpr-ops-limit=1000000000,-fconstexpr-steps=200000000>")
+
 # --- the program around the kernel ------------------------------------------
 
 set(KERNEL_ABI ${PROJECT_SOURCE_DIR}/kernel/overlay/arch/um/os-Ounce)
@@ -290,6 +310,7 @@ add_library(kernel_runtime STATIC
     runtime/kernel/limits.cpp
     runtime/kernel/run.cpp
     runtime/kernel/lending.cpp
+    runtime/kernel/app_code.cpp
     runtime/kernel/window.cpp
     runtime/video/headers.cpp
     runtime/video/worker.cpp
@@ -309,7 +330,7 @@ target_include_directories(kernel_runtime PRIVATE
 # What the input devices' description takes from Kernarium's kernel.
 target_include_directories(kernel_runtime PUBLIC ${KERNARIUM}/kernel/common/input
     ${KERNARIUM}/kernel/common/video)
-target_link_libraries(kernel_runtime PUBLIC engine_jit engine_host)
+target_link_libraries(kernel_runtime PUBLIC engine_jit engine_host convert)
 
 # What draws the guest's picture, on Mesa's drivers (tools/build-mesa.sh).
 if(NOT EXISTS ${MESA}/${OUNCARIUM_HOST}/compile_commands.json)
@@ -408,7 +429,6 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
 
     add_library(boot OBJECT
         apps/boot/android.cpp
-        apps/boot/app_code.cpp
         apps/boot/battery.cpp
         apps/boot/clocks.cpp
         apps/boot/disk.cpp
@@ -445,7 +465,7 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
         VERBATIM
     )
 
-    set(_libraries xz graphics venus video kernel_runtime terminal engine_jit engine_cpu engine_memory engine_host)
+    set(_libraries xz graphics venus video kernel_runtime convert terminal engine_jit engine_cpu engine_memory engine_host)
     list(TRANSFORM _libraries REPLACE "(.+)" "$<TARGET_FILE:\\1>" OUTPUT_VARIABLE _library_files)
     add_custom_command(
         OUTPUT ${PROGRAM}.nro

@@ -69,8 +69,6 @@ and backward branches. The result is 2.5 instructions for one of Android's, 3.1 
 - `host/port/ahead_code.cpp` reads the file before the kernel starts, and kaiHEN maps it like the kernel.
 - It cannot run for the wrong code: the kernel says which pages cannot change (files on EROFS, and files on ext4 that no one
   has open for writing), and the engine compares each with its SHA-256 before it enters.
-- An app's code can lie beside it, in `android/apps/PACKAGE/*.bin`. `apps/boot/app_code.cpp` loads it when the app first runs,
-  and it stays until the program ends. For now such files are made on a PC, with Kernarium's `tools/aot/rewrite.py`.
 - SHA-512 and I8MM instructions, which the A78C lacks, go to the engine.
 - System UI and the home screen are too large to convert as a whole. `tools/android-functions` names the functions
   that run, and `tools/record-code` says how that list is made.
@@ -78,6 +76,24 @@ and backward branches. The result is 2.5 instructions for one of Android's, 3.1 
 To make the file, unpack Kernarium's `…-aot.tar.gz` of the same release, get the libraries that its `manifest.json` lists out of a
 running Android with `adb pull`, and run `tools/convert-android.py`. `tools/make-aot.py` makes a slower one from Kernarium's own
 code, without the libraries.
+
+### Code of apps
+
+What apps bring along runs the slow way the first time, and the program makes code of it for the next time:
+
+1. The JIT notes each place that it translates (`host/port/ran_code.hpp`), as only busy code gets that far.
+2. Linux knows the file at that address (`os-Ounce/app_code.c`). Only installed apps count, `/data/app`. It reads the file for
+   the program too: apps have their libraries inside of the APK.
+3. `convert/` does what Kernarium's `tools/aot/rewrite.py` does, in C++ and only for the functions that ran: `library.cpp` finds them
+   by the table for unwinding the stack, `plan.cpp` decides what each instruction needs, `unit.cpp` writes the code. A million
+   instructions take 0.2 s on a Mac.
+4. `runtime/kernel/app_code.cpp` has the thread that does this once nothing new came for 15 s, or when the app is no longer in use. It
+   runs behind the guest's CPUs. The file goes to `android/apps`, named after the hash of the library's first page.
+5. When code of that library is busy again, the file is loaded. 30 s after the app went to the background its memory is free again.
+   Functions that ran since then are added to the file.
+
+All of it stays below 64 MiB, with the 120 bytes for each instruction that making code takes. What does not fit waits
+until the app ends, or is left out.
 
 ## The Linux kernel
 
@@ -203,7 +219,7 @@ them.
 | --- | --- |
 | Android's RAM | what is free but 1,500 MiB, at most 8 GiB (`choose_ram()`), some 6.4 GiB |
 | `aot.bin` | 581 MiB |
-| An app's own files of this kind | their size, once the app has run |
+| Code of apps | at most 64 MiB, none without an app in use |
 | Translated code, twice | 2 x 96 MiB |
 | Engine's own heap | grows by 8 MiB |
 | Linux's `vmalloc` area, in Android's RAM | 96 MiB |

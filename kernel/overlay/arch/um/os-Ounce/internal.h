@@ -10,6 +10,9 @@
 
 struct uml_pt_regs;
 
+/* app_code.c: these addresses of the current process run often. */
+void ounce_note_code(const unsigned long long *places, unsigned int count);
+
 /* A mutex on ounce_wait(): 0 free, 1 held, 2 held with waiters. */
 struct ounce_lock {
 	unsigned int word;

@@ -1,7 +1,9 @@
 Code made ahead of time for apps, beside Android's own: more such files can be added while
-the guest runs (add_blob()), and the newest is looked in first. The converter does exclusive
-loads and stores in place, on the value, as the JIT does since 0011; before, each one left
-for the engine.
+the guest runs (add_blob()) and taken away again (retire_blob()), and the newest is looked in
+first. Such a file may have code for some pages of a library only (record_sparse). The JIT
+notes the places that it translates, for the program to make such files itself
+(convert/, runtime/kernel/app_code.cpp). The converter does exclusive loads and stores in
+place, on the value, as the JIT does since 0011; before, each one left for the engine.
 
 diff --git a/darwin/cpu/arm64/aot/aot_entry_loop.hpp b/darwin/cpu/arm64/aot/aot_entry_loop.hpp
 index fbf63c492..96396f826 100644
@@ -34,10 +36,77 @@ index fbf63c492..96396f826 100644
  #if UML_AOT_DIAGNOSTICS
  				give_up = diag::EngineReason::exclusive_monitor;
 diff --git a/darwin/cpu/arm64/aot/aot_runtime.cpp b/darwin/cpu/arm64/aot/aot_runtime.cpp
-index bdfe95aff..a917800fc 100644
+index bdfe95aff..2ff31f5bc 100644
 --- a/darwin/cpu/arm64/aot/aot_runtime.cpp
 +++ b/darwin/cpu/arm64/aot/aot_runtime.cpp
-@@ -212,18 +212,44 @@ struct Directory final {
+@@ -141,6 +141,8 @@ constexpr std::size_t record_table_base = 152;
+ constexpr std::size_t record_table_end = 160;
+ constexpr std::size_t record_table_offset = 168;
+ constexpr std::size_t record_table_words = 172;
++/* ouncarium: 1 for a table with parts for some pages only (convert/unit.hpp). */
++constexpr std::size_t record_sparse = 176;
+ constexpr std::size_t record_pages = 180;
+ constexpr std::size_t record_unit_offset = 200;
+ constexpr std::size_t record_page_hashes = 204;
+@@ -149,6 +151,12 @@ constexpr std::size_t record_page_hashes = 204;
+ constexpr std::uint64_t group_words = 16;
+ constexpr std::uint64_t group_record_size = group_words + 4;
+ constexpr std::uint64_t guest_word_bytes = 4;
++/* ouncarium: a sparse table is a word for each page, the distance of the page's part
++ * from the table or 0 for a page without converted code. A part is the records of the
++ * page's groups, then the page's hash. */
++constexpr std::uint64_t page_groups = page_size / (guest_word_bytes * group_words);
++constexpr std::uint64_t part_hash = page_groups * group_record_size;
++constexpr std::uint64_t part_size = part_hash + page_hash_size;
+ 
+ template<typename T>
+ [[nodiscard]] T read_from(const std::uint8_t *blob, std::size_t offset) noexcept
+@@ -173,8 +181,25 @@ struct Library final {
+ 	std::size_t unit_offset;
+ 	/* The SHA-256 of each text page the library was built from. */
+ 	std::size_t page_hashes;
++	bool sparse;
+ };
+ 
++/* The part of a sparse table for a page, or 0. */
++[[nodiscard]] std::size_t part_of(const Library &library, std::uint64_t page) noexcept
++{
++	const auto distance = read<std::uint32_t>(library.table_offset + 4 * page);
++	return distance == 0 ? 0 : library.table_offset + distance;
++}
++
++/* Where the hash of a page is, or 0 for one without. */
++[[nodiscard]] std::size_t hash_of(const Library &library, std::uint64_t page) noexcept
++{
++	if (!library.sparse)
++		return library.page_hashes + page * page_hash_size;
++	const auto part = part_of(library, page);
++	return part == 0 ? 0 : part + part_hash;
++}
++
+ /* The unit offset of the native code of the source word `word` of a
+  * library, or 0 for a word without. The table is one 20-byte record for each
+  * group of 16 words: a byte for each word (its native code's offset from the
+@@ -183,8 +208,16 @@ struct Library final {
+ [[nodiscard]] std::uint32_t native_entry(const Library &library,
+ 	std::uint64_t word) noexcept
+ {
+-	const std::size_t record = library.table_offset +
+-		group_record_size * (word / group_words);
++	std::size_t record = library.table_offset;
++	if (library.sparse) {
++		const auto group = word / group_words;
++		record = part_of(library, group / page_groups);
++		if (record == 0)
++			return 0;
++		record += group_record_size * (group % page_groups);
++	} else {
++		record += group_record_size * (word / group_words);
++	}
+ 	const auto entry = read<std::uint8_t>(record + word % group_words);
+ 	if (entry == 0)
+ 		return 0;
+@@ -212,19 +245,46 @@ struct Directory final {
  	 * must hold. */
  	std::size_t max_pages{};
  
@@ -53,8 +122,8 @@ index bdfe95aff..a917800fc 100644
 -			read<std::uint32_t>(base + record_page_hashes)};
 -	}
 +	[[nodiscard]] Library library(std::uint32_t index) const noexcept;
-+};
-+
+ };
+ 
 +/* ouncarium: further blobs, each with the code of one of the user's apps
 + * (add_blob()). A library's number names it for good: the blob's place here times
 + * 256, plus the library in it, plus the first. Offsets count from the first blob, as
@@ -66,7 +135,7 @@ index bdfe95aff..a917800fc 100644
 +	std::size_t hash{};
 +	std::uint32_t slots{};
 +	std::atomic<bool> present{};
- };
++};
 +constexpr std::uint32_t first_added_library = 0x10000;
 +constexpr std::size_t most_added = 1024;
 +Added g_added[most_added];
@@ -88,12 +157,61 @@ index bdfe95aff..a917800fc 100644
 +		read<std::uint32_t>(base + record_table_words),
 +		read<std::uint32_t>(base + record_pages),
 +		from + read<std::uint32_t>(base + record_unit_offset),
-+		from + read<std::uint32_t>(base + record_page_hashes)};
++		from + read<std::uint32_t>(base + record_page_hashes),
++		read<std::uint32_t>(base + record_sparse) == 1};
 +}
- 
++
  } // namespace
  
-@@ -2591,20 +2617,36 @@ std::int32_t Binder::resolve(::uml::memory::StaticGuestMemory &memory,
+ bool blob_layout_is_sound(const std::uint8_t *blob, std::size_t size) noexcept
+@@ -273,6 +333,20 @@ bool blob_layout_is_sound(const std::uint8_t *blob, std::size_t size) noexcept
+ 		    words != (table_stop - table_start) / 4)
+ 			return false;
+ 		const auto groups = (words + group_words - 1) / group_words;
++		if (field(index, record_sparse) == 1) {
++			if (page_count != (table_stop - table_start) / page_size ||
++			    (table_stop - table_start) % page_size != 0 ||
++			    table_at < start || table_at + 4 * page_count > stop)
++				return false;
++			for (std::uint64_t page = 0; page < page_count; ++page) {
++				const std::uint64_t part =
++					read_from<std::uint32_t>(blob, table_at + 4 * page);
++				if (part != 0 && (part < 4 * page_count ||
++				    table_at + part + part_size > stop))
++					return false;
++			}
++			continue;
++		}
+ 		if (table_at < start || table_at + group_record_size * groups > stop)
+ 			return false;
+ 		if (page_count * page_size < table_stop - table_start)
+@@ -292,6 +366,10 @@ bool blob_layout_is_sound(const std::uint8_t *blob, std::size_t size) noexcept
+ 		    read_from<std::uint32_t>(blob, at + 12) >=
+ 			    field(library, record_pages))
+ 			return false;
++		if (field(library, record_sparse) == 1 &&
++		    read_from<std::uint32_t>(blob, field(library, record_table_offset) +
++			    4 * std::uint64_t{read_from<std::uint32_t>(blob, at + 12)}) == 0)
++			return false;
+ 	}
+ 	return occupied < slots;
+ }
+@@ -2407,10 +2485,10 @@ Binder::Verdict Binder::verify_page(
+ 			std::array<std::uint8_t, page_hash_size> hash;
+ 			CC_SHA256(page.data(), static_cast<CC_LONG>(page_size),
+ 				hash.data());
+-			return std::memcmp(hash.data(), uml_aot_blob +
+-				library.page_hashes + index * page_hash_size,
+-				page_hash_size) == 0 ? SharedOutcome::match :
+-				SharedOutcome::mismatch;
++			const auto stored = hash_of(library, index);
++			return stored != 0 && std::memcmp(hash.data(),
++				uml_aot_blob + stored, page_hash_size) == 0 ?
++				SharedOutcome::match : SharedOutcome::mismatch;
+ 		},
+ 		[&]() noexcept { return mapping_sequence() != sequence_at_start; },
+ 		address, VerdictTable::where(instance.library,
+@@ -2591,20 +2669,36 @@ std::int32_t Binder::resolve(::uml::memory::StaticGuestMemory &memory,
  		return not_ready;
  	UML_AOT_COUNT(pages_hashed, 1);
  	const auto digest = page_digest(page.data());
@@ -141,7 +259,7 @@ index bdfe95aff..a917800fc 100644
  	}
  	const auto library = dir.library(library_index);
  	const std::uint64_t bias =
-@@ -2625,6 +2667,9 @@ Hit Binder::find(::uml::memory::StaticGuestMemory &memory, void *context,
+@@ -2625,6 +2719,9 @@ Hit Binder::find(::uml::memory::StaticGuestMemory &memory, void *context,
  		return {};
  	const ouncarium::Now now{ouncarium::Doing::finding};
  	++ticks_;
@@ -151,7 +269,7 @@ index bdfe95aff..a917800fc 100644
  	UML_AOT_COUNT(page_lookups, 1);
  #if UML_AOT_DIAGNOSTICS
  	if (code_changes != last_changes_) {
-@@ -2743,6 +2788,28 @@ Hit Binder::find(::uml::memory::StaticGuestMemory &memory, void *context,
+@@ -2743,6 +2840,28 @@ Hit Binder::find(::uml::memory::StaticGuestMemory &memory, void *context,
  	return found;
  }
  
@@ -180,7 +298,7 @@ index bdfe95aff..a917800fc 100644
  Hit Binder::entry(std::uint32_t instance_index,
  	std::uint64_t pc) const noexcept
  {
-@@ -3161,6 +3228,39 @@ void restart_catching() noexcept
+@@ -3161,6 +3280,39 @@ void restart_catching() noexcept
  
  } // namespace
  
@@ -258,6 +376,27 @@ index b7dd4827d..8a9ce99d2 100644
  /* Run rewritten code from `hit` until it leaves. `budget` bounds the
   * instructions it may retire before it returns. The guest registers, vectors
   * and flags are committed in `cpu` on every return.
+diff --git a/darwin/cpu/arm64/jit/jit_executor_v2.cpp b/darwin/cpu/arm64/jit/jit_executor_v2.cpp
+index 5c18cd2b9..7143b6fa6 100644
+--- a/darwin/cpu/arm64/jit/jit_executor_v2.cpp
++++ b/darwin/cpu/arm64/jit/jit_executor_v2.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "jit_exclusive_run.hpp"
+ #include "host/port/marks.hpp"
++#include "host/port/ran_code.hpp"
+ #include "jit_executor_internal.hpp"
+ #include "jit_semantic_memory.hpp"
+ #include "jit_semantic_reservation.hpp"
+@@ -191,6 +192,8 @@ JitExecutor::Implementation::compile_v2_block(
+       (translation_key_mode(key) & translation_mode_tracked) != 0U;
+   const auto mode = tracked ? v2::UnitMode::tracked : v2::UnitMode::linked;
+   const auto sme_mode = translation_key_mode(key) & svcr_mask;
++  if (!tracked)
++    ouncarium::note_translated(pc);
+   /* The scan decodes each word of the unit once, and leaves the decodes for
+    * its lowering. The plan is on this frame: it is the one unit's. */
+   v2::UnitPlan plan;
 diff --git a/tools/aot/rewrite.py b/tools/aot/rewrite.py
 index 9054f6a09..38bde1cd6 100644
 --- a/tools/aot/rewrite.py

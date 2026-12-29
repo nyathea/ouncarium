@@ -32,7 +32,7 @@ docker run --rm -v "$root/build:/build" -v "$root/host/linux:/host:ro" "$image" 
 	gcc -shared -fPIC -Wl,--no-as-needed -o vulkan/libvulkan.so.1 /host/vulkan.c \
 		-L$m/gallium/targets/lavapipe -l:libvulkan_lvp.so -Wl,-rpath,$m/gallium/targets/lavapipe
 	g++ -Wl,--gc-sections -o boot $(find CMakeFiles/boot_main.dir -name "*.obj" -o -name "*.o") libgraphics.a \
-		-Wl,--start-group libvenus.a /build/venus/linux/libvenus.a libkernel_runtime.a libengine_jit.a \
+		-Wl,--start-group libvenus.a /build/venus/linux/libvenus.a libkernel_runtime.a libconvert.a libengine_jit.a \
 		libengine_cpu.a libengine_memory.a libengine_host.a \
 		$m/gallium/drivers/llvmpipe/libllvmpipe.a $m/gallium/drivers/softpipe/libsoftpipe.a \
 		$m/gallium/drivers/zink/libzink.a $m/gallium/winsys/sw/null/libws_null.a \

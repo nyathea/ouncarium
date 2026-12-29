@@ -19,6 +19,7 @@
 #include "runtime/devices/gpu.hpp"
 #include "runtime/devices/network.hpp"
 #include "runtime/devices/socket.hpp"
+#include "runtime/kernel/app_code.hpp"
 #include "runtime/kernel/image.hpp"
 #include "runtime/kernel/run.hpp"
 #include "uml_ounce_host.h"
@@ -199,7 +200,7 @@ int main(int argc, char **argv)
 	const char *driver{};
 	PictureFile *picture{};
 	const char *ahead{};
-	std::vector<const char *> app_code;
+	const char *app_code = nullptr;
 	std::chrono::seconds ahead_after{2};
 	bool network = false;
 	const char *script{};
@@ -219,7 +220,7 @@ int main(int argc, char **argv)
 		else if (option == "--ahead" && index + 1 < argc)
 			ahead = argv[++index];
 		else if (option == "--app-code" && index + 1 < argc)
-			app_code.push_back(argv[++index]);
+			app_code = argv[++index];
 		else if (option == "--ahead-after" && index + 1 < argc)
 			ahead_after = std::chrono::seconds{
 				std::strtoul(argv[++index], nullptr, 10)};
@@ -317,11 +318,12 @@ int main(int argc, char **argv)
 			const auto failure = ouncarium::load_ahead_code(ahead, stop);
 			std::fprintf(stderr, "boot: %s\n", failure.empty() ?
 				"code made ahead of time is ready" : ("FAILED: " + failure).c_str());
-			for (const char *const file : app_code) {
-				const auto wrong = ouncarium::add_app_code(file);
-				std::fprintf(stderr, "boot: %s: %s\n", file,
-					wrong.empty() ? "is there" : wrong.c_str());
-			}
+			if (app_code != nullptr)
+				ouncarium::app_code::start({.folder = app_code,
+					.tell = [](std::string_view text) {
+						std::fprintf(stderr, "%.*s", static_cast<int>(text.size()),
+							text.data());
+					}});
 			std::this_thread::sleep_for(std::chrono::seconds{5});
 			if (failure.empty())
 				std::fprintf(stderr, "boot: %s\n", ouncarium::engine_use().ahead != 0 ?
@@ -343,6 +345,7 @@ int main(int argc, char **argv)
 		}}.detach();
 	const int status = ouncarium::run_kernel(image.entry(block_address),
 		{memory, memory, ram, descriptor}, options, failure);
+	ouncarium::app_code::stop();
 	if (!failure.empty())
 		std::fprintf(stderr, "boot: %s\n", failure.c_str());
 	std::fprintf(stderr, "kernel ended with status %d\n", status);

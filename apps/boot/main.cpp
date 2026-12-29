@@ -5,7 +5,6 @@
  * made on purpose: kaiHEN's crash report then has the place where every thread is.
  * tools/symbolize.py names both. */
 #include "android.hpp"
-#include "app_code.hpp"
 #include "battery.hpp"
 #include "clocks.hpp"
 #include "disk.hpp"
@@ -35,6 +34,7 @@
 #include "runtime/video/check.hpp"
 #include "runtime/graphics/check.hpp"
 #include "runtime/graphics/renderer.hpp"
+#include "runtime/kernel/app_code.hpp"
 #include "runtime/kernel/image.hpp"
 #include "runtime/kernel/lending.hpp"
 #include "runtime/kernel/run.hpp"
@@ -275,7 +275,6 @@ private:
 };
 Log log_file;
 Profile profile;
-AppCode app_code;
 
 std::atomic<bool> android_up{false};
 
@@ -571,7 +570,7 @@ void *run_linux(void *argument)
 	const int result = ouncarium::run_kernel(image.entry(address),
 		{memory.source(), memory.run(), ram_bytes, descriptor}, options, failure);
 	profile.stop();
-	app_code.stop();
+	ouncarium::app_code::stop();
 	if (!failure.empty())
 		say("%s", failure.c_str());
 	say("kernel ended with status %d after %.2f s", result,
@@ -1491,8 +1490,8 @@ void run(const Choice &chosen)
 					static_cast<double>(armGetSystemTickFreq()));
 			log_file.add(describe_card());
 			profile.start(guest_cpus);
-			app_code.start(android_app_code, guest_cpus,
-				[](std::string_view text) { log_file.add(text); });
+			ouncarium::app_code::start({.folder = android_app_code,
+				.tell = [](std::string_view text) { log_file.add(text); }});
 		}
 	}
 	gpu_load.close();
@@ -1503,7 +1502,7 @@ void run(const Choice &chosen)
 		pthread_join(thread, nullptr);
 	log_file.add(clocks.restore());
 	log_file.add(profile.finish("sdmc:/switch/ouncarium/cpu-profile.bin"));
-	app_code.stop();
+	ouncarium::app_code::stop();
 	ahead_code.finish();
 	display.set_help("");
 	display.set_visible(true);

@@ -146,6 +146,40 @@ int ounce_lender(void);
 int ounce_lend_next(struct ounce_loan *loan);
 void ounce_lend_done(unsigned long long start, unsigned long long bytes);
 
+/* The code of apps that runs often, for the program to make faster code from it. Linux says
+ * which files it is in, and reads them for the program. */
+#define OUNCE_RAN_CODE 128
+/* The addresses that the engine noted on this thread since the last call. */
+unsigned int ounce_ran_code(unsigned long long *places, unsigned int most);
+/* From here on `file` is this one, till Linux was asked to forget it. A library in it begins
+ * at one of `starts`, the likely one first. */
+void ounce_app_code_found(unsigned int file, const char *path,
+			  const unsigned long long *starts, unsigned int count);
+/* Code at this place of the file runs. */
+void ounce_app_code_ran(unsigned int file, unsigned long long place);
+enum {
+	OUNCE_CODE_READ,	/* the bytes, or a negative errno */
+	OUNCE_CODE_LOOK,	/* one of the below, with a process that uses it times 256 */
+	OUNCE_CODE_FORGET,	/* 1, or 0 when a process has it again */
+};
+enum {
+	OUNCE_CODE_UNUSED,	/* no process has it */
+	OUNCE_CODE_BEHIND,	/* only apps that are not in use */
+	OUNCE_CODE_USED,
+};
+struct ounce_code_request {
+	int what;
+	unsigned int file;
+	unsigned long long at;
+	void *into;
+	unsigned long length;
+};
+/* A descriptor that can be read when there is a request. */
+int ounce_app_code_reader(void);
+/* The next request; 0 for none. Each gets an ounce_app_code_done(). */
+int ounce_app_code_next(struct ounce_code_request *request);
+void ounce_app_code_done(long long result);
+
 #ifdef __cplusplus
 }
 #endif

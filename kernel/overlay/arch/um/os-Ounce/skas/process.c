@@ -263,6 +263,8 @@ void userspace(struct uml_pt_regs *registers)
 		unsigned int dispatch;
 		int event;
 		int stepping;
+		unsigned long long ran[OUNCE_RAN_CODE];
+		unsigned int ran_count;
 
 		/*
 		 * This loop is Darwin's user-mode return path.  Cooperative timer or
@@ -312,6 +314,8 @@ void userspace(struct uml_pt_regs *registers)
 		end_guest_step(registers, stepping);
 		if (event == DARWIN_UML_EVENT_STOP)
 			ounce_shutdown(0);
+		/* Before another task can run on this thread. */
+		ran_count = ounce_ran_code(ran, OUNCE_RAN_CODE);
 		ounce_ipi_poll();
 		current_set_tls(guest_tls);
 		/*
@@ -333,6 +337,8 @@ void userspace(struct uml_pt_regs *registers)
 		 * interrupt must not leave the previous call's number here for it
 		 * to act on whatever the return register now holds. */
 		UPT_SYSCALL_NR(registers) = -1;
+		if (ran_count)
+			ounce_note_code(ran, ran_count);
 		switch (event) {
 		case DARWIN_UML_EVENT_SYSCALL:
 #ifdef CONFIG_UML_ARM64_SME
