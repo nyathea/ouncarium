@@ -56,6 +56,8 @@ constexpr std::size_t least_new = 2000;
 constexpr std::size_t least_new_behind = 500;
 /* What making a file takes besides what it takes for each instruction. */
 constexpr std::size_t making_takes = std::size_t{6} << 20;
+/* What a file has for each instruction, at most: 18 to 31 in games. */
+constexpr std::size_t file_bytes_per_instruction = 32;
 constexpr std::size_t most_noted = 16384;
 constexpr std::size_t most_loaded = 16;
 constexpr unsigned files = 64;
@@ -375,7 +377,7 @@ void Maker::unload(Entry &entry)
 std::size_t Maker::spare() const
 {
 	if (!options_.left)
-		return options_.memory;
+		return options_.while_making;
 	const auto left = options_.left();
 	return left > left_for_others ? left - left_for_others : 0;
 }
@@ -489,10 +491,15 @@ void Maker::make(Entry &entry)
 	/* As much as there is room for. If that is little, it waits for the app to end, which
 	 * gives the room of its code back. */
 	const auto others = taken() + making_takes;
-	const auto room = others >= options_.memory ? 0 : options_.memory - others;
+	const auto room = others >= options_.while_making ? 0 : options_.while_making - others;
 	const auto unused = spare();
-	const auto most = unused <= making_takes ? 0 :
+	const auto can_make = unused <= making_takes ? 0 :
 		std::min(room, unused - making_takes) / convert::bytes_per_instruction;
+	/* The next time it has to fit beside the others, or the app gets none of it. */
+	const auto beside = taken() - (entry.code ? entry.code->memory.bytes : 0);
+	const auto can_load = beside >= options_.memory ? 0 :
+		(options_.memory - beside) / file_bytes_per_instruction;
+	const auto most = std::min(can_make, can_load);
 	const auto had = instructions_in(entry.made);
 	if (had + std::min(entry.wanted_instructions, least_new_behind) > most) {
 		entry.since_new = 0;

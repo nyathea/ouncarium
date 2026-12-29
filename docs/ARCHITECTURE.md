@@ -113,8 +113,8 @@ What apps bring along runs the slow way the first time, and the program makes co
 5. When code of that library is busy again, the file is loaded. 30 s after the app went to the background its memory is free again.
    Functions that ran since then are added to the file.
 
-All of it stays below 64 MiB, with the 120 bytes for each instruction that making code takes, and leaves the rest of the
-program 128 MiB. What does not fit waits until the app ends, or is left out. When less than 64 MiB are left, or a guest CPU
+The code that is loaded stays below 64 MiB. Making code takes 120 bytes for each instruction, so for those seconds it is 128 MiB. The
+rest of the program always keeps 128 MiB. What does not fit waits until the app ends, or is left out. When less than 64 MiB are left, or a guest CPU
 waits for memory, this code goes again: what is not in use first, then the largest.
 
 ## The Linux kernel
@@ -264,7 +264,7 @@ them.
 | --- | --- |
 | Android's RAM | what is free but 1,500 MiB, at most 8 GiB (`choose_ram()`), some 6.4 GiB |
 | `aot.bin` | 581 MiB |
-| Code of apps | at most 64 MiB, none without an app in use |
+| Code of apps | at most 64 MiB, for seconds 128 MiB while it is made; none without an app in use |
 | Translated code, twice | 2 x 96 MiB |
 | Engine's own heap | grows by 8 MiB |
 | Linux's `vmalloc` area, in Android's RAM | 96 MiB |
