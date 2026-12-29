@@ -1,0 +1,146 @@
+The interpreter's side and the JIT take turns within one guest entry
+(host/port/tiered_engine.cpp), and each turn left the address space and entered it again,
+put the guest's floating-point environment away and got it back. Now the entry is one for
+both: the JIT joins the context that the other executor entered (join_execution()), and
+each only lets go of what is its own when the other goes on (pause_execution()).
+
+diff --git a/darwin/cpu/arm64/gadgets/executor.hpp b/darwin/cpu/arm64/gadgets/executor.hpp
+index 0e3999023..1015a7291 100644
+--- a/darwin/cpu/arm64/gadgets/executor.hpp
++++ b/darwin/cpu/arm64/gadgets/executor.hpp
+@@ -77,6 +77,18 @@ public:
+ 	[[nodiscard]] bool begin_execution(unsigned long generation,
+ 					   std::uint64_t guest_pc);
+ 	void end_execution() noexcept;
++	/* ouncarium: between the two, the JIT may run the same guest CPU in the same
++	 * address space, by the context that begin_execution() entered. The guest's
++	 * floating-point environment stays in the host's registers over it. */
++	void pause_execution() noexcept
++	{
++		if (current_cpu_ != nullptr)
++			current_cpu_->gadget_indirect_miss = nullptr;
++	}
++	[[nodiscard]] void *entered_context() const noexcept
++	{
++		return execution_context_;
++	}
+ 
+ 	[[nodiscard]] ::uml::cpu::EngineEvent run_block(
+ 		CpuState &cpu, ::uml::memory::StaticGuestMemory &memory,
+diff --git a/darwin/cpu/arm64/jit/jit_executor.hpp b/darwin/cpu/arm64/jit/jit_executor.hpp
+index e54af398c..6a7c7ad79 100644
+--- a/darwin/cpu/arm64/jit/jit_executor.hpp
++++ b/darwin/cpu/arm64/jit/jit_executor.hpp
+@@ -232,6 +232,12 @@ public:
+ 	[[nodiscard]] bool begin_execution(unsigned long generation,
+ 					   std::uint64_t guest_pc);
+ 	void end_execution() noexcept;
++	/* ouncarium: instead of begin_execution(), for a run in an address space whose
++	 * context another executor has entered and leaves after end_execution(). */
++	[[nodiscard]] bool join_execution(unsigned long generation, void *context);
++	/* ouncarium: the other executor goes on with the guest CPU, until the next
++	 * run_block() or end_execution(). */
++	void pause_execution() noexcept;
+ 	[[nodiscard]] ::uml::cpu::EngineEvent run_block(
+ 		CpuState &cpu, ::uml::memory::StaticGuestMemory &memory,
+ 		unsigned long generation, std::size_t &executed);
+diff --git a/darwin/cpu/arm64/jit/jit_executor_internal.hpp b/darwin/cpu/arm64/jit/jit_executor_internal.hpp
+index 84bc637b3..8f0823b39 100644
+--- a/darwin/cpu/arm64/jit/jit_executor_internal.hpp
++++ b/darwin/cpu/arm64/jit/jit_executor_internal.hpp
+@@ -95,6 +95,8 @@ public:
+   [[nodiscard]] bool begin_execution(unsigned long generation,
+                                      std::uint64_t guest_pc);
+   void end_execution() noexcept;
++  [[nodiscard]] bool join_execution(unsigned long generation, void *context);
++  void pause_execution() noexcept;
+   [[nodiscard]] Event run_block(CpuState &cpu, StaticGuestMemory &memory,
+                                 unsigned long generation,
+                                 std::size_t &executed);
+@@ -523,6 +525,8 @@ private:
+   Tlb *tlb_{};
+   void *execution_context_{};
+   unsigned long execution_generation_{};
++  /* The context is another executor's (join_execution). */
++  bool context_is_lent_{};
+   /* The execution context's code-change sequence, which every run
+    * publishes in CpuState::code_sequence for the ISB to check. */
+   const std::uint64_t *code_sequence_{&arm64::no_code_changes};
+diff --git a/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp b/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp
+index ae4610179..ffd7be6a6 100644
+--- a/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp
++++ b/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp
+@@ -160,7 +160,8 @@ JitExecutor::Implementation::~Implementation() {
+   }
+   release_current_reservation();
+   unregister_jit_store_participant(store_participant_);
+-  darwin_uml_static_vm_execution_context_destroy(execution_context_);
++  if (!context_is_lent_)
++    darwin_uml_static_vm_execution_context_destroy(execution_context_);
+ }
+ 
+ [[nodiscard]] bool JitExecutor::Implementation::begin_execution(unsigned long generation,
+@@ -201,8 +202,45 @@ void JitExecutor::Implementation::end_execution() noexcept {
+   }
+   release_current_reservation();
+   current_cpu_ = nullptr;
+-  if (execution_context_ != nullptr)
++  if (context_is_lent_) {
++    context_is_lent_ = false;
++    execution_context_ = nullptr;
++    execution_generation_ = 0;
++    code_sequence_ = &arm64::no_code_changes;
++  } else if (execution_context_ != nullptr) {
+     (void)darwin_uml_static_vm_execution_context_end(execution_context_);
++  }
++}
++
++[[nodiscard]] bool
++JitExecutor::Implementation::join_execution(unsigned long generation,
++                                            void *context) {
++  if (!cache_lease_.admitted() || !arena_.valid() ||
++      !single_instruction_arena_.valid() || tlb_ == nullptr ||
++      context == nullptr)
++    return false;
++  prepared_memory_ = nullptr;
++  if (!context_is_lent_)
++    darwin_uml_static_vm_execution_context_destroy(execution_context_);
++  context_is_lent_ = true;
++  execution_context_ = context;
++  execution_generation_ = generation;
++  const auto *sequence =
++      darwin_uml_static_vm_execution_context_code_sequence(context);
++  code_sequence_ = sequence != nullptr ? sequence : &arm64::no_code_changes;
++  thread_cells_ = resolve_thread_cells();
++  return true;
++}
++
++void JitExecutor::Implementation::pause_execution() noexcept {
++  /* As at an end, but for what both executors have in common. */
++  pending_indirect_ = {};
++  if (v2_context_ != nullptr)
++    v2_context_->links->pending = {};
++  if (current_cpu_ != nullptr)
++    note_run_end(*current_cpu_);
++  release_current_reservation();
++  current_cpu_ = nullptr;
+ }
+ 
+ [[nodiscard]] bool JitExecutor::Implementation::preempted() const noexcept { return preempted_; }
+@@ -324,6 +362,16 @@ void JitExecutor::end_execution() noexcept {
+     implementation_->end_execution();
+ }
+ 
++bool JitExecutor::join_execution(unsigned long generation, void *context) {
++  return implementation_ != nullptr &&
++         implementation_->join_execution(generation, context);
++}
++
++void JitExecutor::pause_execution() noexcept {
++  if (implementation_ != nullptr)
++    implementation_->pause_execution();
++}
++
+ Event JitExecutor::run_block(CpuState &cpu, StaticGuestMemory &memory,
+                              unsigned long generation, std::size_t &executed) {
+   if (implementation_ == nullptr) {

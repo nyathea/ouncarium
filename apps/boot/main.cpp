@@ -1350,10 +1350,11 @@ void run(const Choice &chosen)
 			const auto index = static_cast<unsigned>(what);
 			return counts[index] - told_counts[index];
 		};
-		std::snprintf(text, sizeof(text), "engine: %" PRIu64 " K dispatches, %" PRIu64
+		std::snprintf(text, sizeof(text), "engine: %" PRIu64 " K dispatches, %" PRIu64 " K changes between interpreter and JIT, %" PRIu64
 			" K slow atomics; %" PRIu64 " changes of program kept their addresses, %"
 			PRIu64 " did not; code thrown away %" PRIu64 " times\n",
-			since(Count::dispatches) / 1000, since(Count::atomics) / 1000,
+			since(Count::dispatches) / 1000, since(Count::changes) / 1000,
+			since(Count::atomics) / 1000,
 			since(Count::tables_kept), since(Count::tables_new), since(Count::thrown_away));
 		log_file.add(text);
 		told_counts = counts;

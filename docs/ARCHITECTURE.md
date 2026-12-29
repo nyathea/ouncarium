@@ -50,6 +50,9 @@ There are three ways to run guest code, and `host/port/tiered_engine.cpp` choose
    for it. The interpreter goes on until the code can run.
 3. **Code made ahead of time**, `aot.bin`, has Android's libraries. Nearly all instructions of a start run there.
 
+- **Changes between them** happen millions of times a minute. A guest entry is one for all three: the JIT joins the address space
+  that the interpreter's side entered, and the floating-point environment stays in the CPU's registers (patch 0014). A function made ahead of time
+  that the JIT's code calls over and over for a moment only, such as `malloc()`, goes to the JIT too, after 1,024 times.
 - **Exclusive loads and stores** (`LDXR`, `STXR`) work on the value: the load keeps the address and what it read, the store is
   one compare-and-swap (patch 0011). Upstream's JIT stops all other CPUs for each pair that does not fit into one unit, which
   took up to 30 µs with six busy threads.

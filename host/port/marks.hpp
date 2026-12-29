@@ -29,6 +29,7 @@ enum class Doing : std::uint8_t {
 /* How often something came up, for the log. */
 enum class Count : std::uint8_t {
 	dispatches,  /* of the engine, to any code */
+	changes,     /* from the interpreter's side to the JIT and back */
 	atomics,     /* as Doing::atomics */
 	tables_kept, /* changes to another program whose table of addresses was still there */
 	tables_new,  /* and to one that has to fill it again */

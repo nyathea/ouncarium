@@ -11,14 +11,18 @@
  * Android's own libraries have code that was made ahead of time (ahead_code.hpp),
  * which needs none of this. The interpreter enters it before it interprets, and
  * leaves it where that code ends. What runs there does not count as busy, so the
- * JIT does not translate it again; what was busy before the code was there, or is
- * too short to be worth an entry, stays with the JIT.
+ * JIT does not translate it again; what was busy before the code was there, is too
+ * short to be worth an entry, or is what the JIT's own code keeps calling for a
+ * moment only, stays with the JIT.
  *
  * Both engines keep the guest's whole state in CpuState and see changes of guest
  * code through the address space's own counters, so they can take turns within
  * one guest entry. What must hold at a change:
- *   - an engine ends its run before the other begins one (end_execution puts
- *     what it holds in host registers back);
+ *   - the engine that stops lets go of what is its own (pause_execution). The
+ *     guest entry itself is one for both: the interpreter's side enters the address
+ *     space and leaves it, and the JIT joins it when it first has something to run.
+ *     The guest's floating-point environment stays in the host's registers, which
+ *     CpuState says for both in the same way;
  *   - no exclusive monitor is open: each engine has its own account of it. A
  *     change waits for the store-exclusive. */
 #include "cpu/arm64/engine_adapters.hpp"
@@ -33,15 +37,16 @@
 #include "cpu/arm64/jit/jit_executor_pool.hpp"
 #include "host/port/ahead_code.hpp"
 #include "host/port/tiering.hpp"
+#include "ounce_host_counter.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <exception>
 #include <memory>
 #include <optional>
+#include <utility>
 
 namespace uml::cpu::arm64::detail {
 namespace {
@@ -53,7 +58,22 @@ std::atomic<std::uint32_t> compile_after{4096};
 std::atomic<std::uint64_t> interpreted_total;
 std::atomic<std::uint64_t> translated_total;
 std::atomic<std::uint64_t> ahead_total;
-std::atomic<std::uint64_t> nanoseconds_total;
+std::atomic<std::uint64_t> ticks_total;
+
+/* The host's own counter: the clock's function costs more than what a short run does. */
+[[nodiscard]] std::uint64_t ticks() noexcept
+{
+	std::uint64_t now;
+	__asm__ volatile("mrs %0, " OUNCE_HOST_COUNTER : "=r"(now));
+	return now;
+}
+
+[[nodiscard]] std::uint64_t ticks_per_second() noexcept
+{
+	std::uint64_t frequency;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+	return frequency;
+}
 
 /* How much has been run from each place in the guest's code. A place that meets
  * another's entry wears it down before it takes it over, so the entries of
@@ -166,7 +186,16 @@ public:
 		std::uint64_t pc)
 	{
 		single_step_ = false;
-		return begin(wants_jit(busy_.find(pc, generation)), generation, pc);
+		compiled_ = false;
+		joined_ = false;
+		if (!gadgets_.begin_execution(generation, pc))
+			return false;
+		open_ = true;
+		if (wants_jit(busy_.find(pc, generation)) && !go_to_jit(generation)) {
+			end_execution();
+			return false;
+		}
+		return true;
 	}
 
 	void end_execution() noexcept
@@ -174,10 +203,9 @@ public:
 		if (!open_)
 			return;
 		open_ = false;
-		if (compiled_)
+		if (std::exchange(joined_, false))
 			jit_->end_execution();
-		else
-			gadgets_.end_execution();
+		gadgets_.end_execution();
 	}
 
 	void set_single_step(bool enabled) noexcept
@@ -196,12 +224,14 @@ public:
 		ouncarium::count(ouncarium::Count::dispatches);
 		const auto code = busy_.find(cpu.pc, generation);
 		const bool compiled = wants_jit(code);
+		const bool from_jit = compiled_;
 		if (compiled == compiled_) {
 			held_back_ = 0;
 		} else if (may_change(cpu)) {
-			end_execution();
 			cpu.clear_exclusive_monitor();
-			if (!begin(compiled, generation, cpu.pc))
+			if (!compiled)
+				leave_jit();
+			else if (!go_to_jit(generation))
 				return EngineEvent::fatal;
 		}
 		/* One instruction at a time is not worth translating, so then there
@@ -222,6 +252,8 @@ public:
 			event = gadgets_.run_aot_block(cpu, memory, generation, executed);
 			if (aot::entries_on_this_thread != entries) {
 				executed_[2] += executed;
+				if (from_jit && executed < short_visit)
+					code.add(visit_weight(), most_weight());
 				return event;
 			}
 		} else {
@@ -230,12 +262,10 @@ public:
 		if (compiled_ && jit_->code_left()) {
 			/* The code is on its way. Until it is there, the interpreter runs
 			 * this place, and looks for the code now and then. */
-			end_execution();
+			leave_jit();
 			/* It may be the store of an exclusive pair that began in the JIT.
 			 * It fails, and the interpreter does the pair again. */
 			cpu.clear_exclusive_monitor();
-			if (!begin(false, generation, cpu.pc))
-				return EngineEvent::fatal;
 			event = gadgets_.run_block(cpu, memory, generation, executed);
 			code.look_again_later(
 				compile_after.load(std::memory_order_relaxed));
@@ -243,9 +273,7 @@ public:
 		executed_[compiled_ ? 1 : 0] += executed;
 		/* A run costs something besides its instructions. */
 		constexpr std::uint32_t entry_cost = 128;
-		const auto threshold = compile_after.load(std::memory_order_relaxed);
-		code.add(static_cast<std::uint32_t>(executed) + entry_cost,
-			2U * threshold);
+		code.add(static_cast<std::uint32_t>(executed) + entry_cost, most_weight());
 		return event;
 	}
 
@@ -289,6 +317,23 @@ private:
 		return code.busy(threshold);
 	}
 
+	[[nodiscard]] static std::uint32_t most_weight() noexcept
+	{
+		return 2U * compile_after.load(std::memory_order_relaxed);
+	}
+
+	/* The JIT's code calls a function that was made ahead of time and that soon
+	 * returns, such as malloc(): the way there and back costs more than the function.
+	 * After this many times the JIT translates it, and then the call stays inside. */
+	static constexpr std::size_t short_visit = 1024;
+	static constexpr std::uint32_t visits_to_translate = 1024;
+
+	[[nodiscard]] static std::uint32_t visit_weight() noexcept
+	{
+		return std::max(1U,
+			compile_after.load(std::memory_order_relaxed) / visits_to_translate);
+	}
+
 	[[nodiscard]] static bool monitor_open(const CpuState &cpu) noexcept
 	{
 		return cpu.exclusive_size != 0 || cpu.exclusive_key != 0;
@@ -308,24 +353,34 @@ private:
 		return false;
 	}
 
-	[[nodiscard]] bool begin(
-		bool compiled, unsigned long generation, std::uint64_t pc)
+	[[nodiscard]] bool go_to_jit(unsigned long generation)
 	{
-		if (compiled && jit_ == nullptr) {
+		if (jit_ == nullptr) {
 			borrowed_.emplace(borrow_jit_executor(session_, preferred_slot_));
 			if (!*borrowed_)
 				return false;
 			preferred_slot_ = borrowed_->slot();
 			jit_ = &borrowed_->executor();
 		}
-		if (compiled) {
+		ouncarium::count(ouncarium::Count::changes);
+		gadgets_.pause_execution();
+		/* It has its own idea of the table's flags, so each time. */
+		jit_->use_table(gadgets_.table_for(generation));
+		if (!joined_) {
 			jit_->set_single_step(single_step_);
-			jit_->use_table(gadgets_.table_for(generation));
+			if (!jit_->join_execution(generation, gadgets_.entered_context()))
+				return false;
+			joined_ = true;
 		}
-		compiled_ = compiled;
-		open_ = compiled ? jit_->begin_execution(generation, pc) :
-			gadgets_.begin_execution(generation, pc);
-		return open_;
+		compiled_ = true;
+		return true;
+	}
+
+	void leave_jit() noexcept
+	{
+		ouncarium::count(ouncarium::Count::changes);
+		jit_->pause_execution();
+		compiled_ = false;
 	}
 
 	/* How much each of the last 32-bit programs has run on this CPU. */
@@ -354,6 +409,8 @@ private:
 	/* In this entry: interpreted, translated, made ahead of time. */
 	std::array<std::uint64_t, 3> executed_{};
 	bool open_{};
+	/* The JIT takes part in it. */
+	bool joined_{};
 	/* Which of the two has the run, or had the last one. */
 	bool compiled_{};
 	bool single_step_{};
@@ -393,7 +450,7 @@ public:
 		    (session_ != 0 && !pool_configuration_admitted_))
 			return {.reason = ExitReason::fatal};
 		const ouncarium::Now now{ouncarium::Doing::engine};
-		const auto started = std::chrono::steady_clock::now();
+		const auto started = ticks();
 		tiers_.set_jit(standalone_.get(), session_);
 		ExecutionResult result{.reason = ExitReason::fatal};
 		try {
@@ -404,12 +461,7 @@ public:
 			say_failure("an exception");
 		}
 		tiers_.finish_entry();
-		nanoseconds_total.fetch_add(
-			static_cast<std::uint64_t>(
-				std::chrono::nanoseconds{
-					std::chrono::steady_clock::now() - started}
-					.count()),
-			std::memory_order_relaxed);
+		ticks_total.fetch_add(ticks() - started, std::memory_order_relaxed);
 		return result;
 	}
 
@@ -482,8 +534,8 @@ EngineUse engine_use() noexcept
 		.interpreted = interpreted_total.load(std::memory_order_relaxed),
 		.translated = translated_total.load(std::memory_order_relaxed),
 		.ahead = ahead_total.load(std::memory_order_relaxed),
-		.seconds = static_cast<double>(nanoseconds_total.load(
-			std::memory_order_relaxed)) / 1e9,
+		.seconds = static_cast<double>(ticks_total.load(std::memory_order_relaxed)) /
+			static_cast<double>(ticks_per_second()),
 	};
 }
 

@@ -14,6 +14,7 @@
  * SIGTERM presses the machine's power button.
  * As on the console, no page of memory is both writable and executable. */
 #include "host/port/ahead_code.hpp"
+#include "host/port/marks.hpp"
 #include "host/port/tiering.hpp"
 #include "runtime/adb/shell.hpp"
 #include "runtime/devices/gpu.hpp"
@@ -353,6 +354,7 @@ int main(int argc, char **argv)
 					std::fprintf(stderr, "%s\n", vulkan.c_str());
 			}
 		}}.detach();
+	ouncarium::own_mark = &ouncarium::marks[0];
 	const int status = ouncarium::run_kernel(image.entry(block_address),
 		{memory, memory, ram, descriptor}, options, failure);
 	ouncarium::app_code::stop();

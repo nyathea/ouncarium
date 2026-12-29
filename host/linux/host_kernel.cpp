@@ -2,6 +2,7 @@
 /* The services of uml_ounce_host.h on the verification host. Linux's numbers
  * are the ones the kernel expects, so errno passes through. */
 #include "runtime/kernel/run.hpp"
+#include "host/port/marks.hpp"
 #include "uml_ounce_host.h"
 
 #include <cerrno>
@@ -28,11 +29,14 @@ thread_local unsigned long thread_word;
 struct Start final {
 	void (*function)(void *);
 	void *argument;
+	int cpu;
 };
 
 void *run_thread(void *argument)
 {
 	const std::unique_ptr<Start> start{static_cast<Start *>(argument)};
+	if (start->cpu >= 0 && start->cpu < static_cast<int>(std::size(ouncarium::marks)))
+		ouncarium::own_mark = &ouncarium::marks[start->cpu];
 	start->function(start->argument);
 	return nullptr;
 }
@@ -87,7 +91,7 @@ void ounce_wake(const unsigned int *word, int count)
 int ounce_thread_create(unsigned long *handle, void (*function)(void *),
 	void *argument, const char *name, int cpu)
 {
-	auto start = std::make_unique<Start>(Start{function, argument});
+	auto start = std::make_unique<Start>(Start{function, argument, cpu});
 	pthread_t thread;
 	const int error = pthread_create(&thread, nullptr, run_thread, start.get());
 	if (error != 0)
