@@ -24,10 +24,13 @@ constexpr double stranger = 2 * ms;
 constexpr unsigned watched_only = 250;
 /* How far ahead of the refresh Android's beat is, or behind it: Android has its picture ready
  * some time before its beat. The less, the sooner a picture is seen. So it gets less till one
- * comes too late, then more, and stays there for a while. */
+ * comes too late, then more, and stays there for a while. A program that draws less often than
+ * the screen shows is late by itself, and no lead helps it. */
 constexpr double first_lead = 5 * ms, least_lead = -6 * ms, most_lead = 8 * ms;
 /* No step of the timer is longer: Android takes that for the clock's usual unrest. */
 constexpr double most_step = 0.1 * ms;
+/* So many pictures at every refresh, and a late one after them is worth more lead. */
+constexpr unsigned steady_enough = 3;
 
 struct Counts final {
 	unsigned shown{}, after_one{}, after_two{}, after_more{}, late{};
@@ -61,6 +64,8 @@ struct State final {
 	/* How far ahead it really is, from minus half a refresh to half a one. */
 	double ahead{};
 	bool was_late{};
+	/* Pictures in a row that came one refresh after the last. */
+	unsigned steady{};
 	Time lead_changed{}, enough_changed{};
 
 	Counts counts;
@@ -118,7 +123,6 @@ bool learn(State &all, Time from, Time to)
 	if (std::abs(error) > stranger) {
 		if (++all.strangers == 3 && narrow) {
 			all.refresh = middle;
-			all.period = usual_period;
 			all.last_shown = 0;
 		}
 		if (all.strangers >= 3)
@@ -143,7 +147,7 @@ void change_lead(State &all, bool too_late, Time now)
 		all.enough_changed = all.lead_changed = now;
 		return;
 	}
-	if (between(all.enough_changed, now) > 60'000 * ms) {
+	if (between(all.enough_changed, now) > 10'000 * ms) {
 		all.enough = std::max(all.enough - 0.5 * ms, least_lead);
 		all.enough_changed = now;
 	}
@@ -166,9 +170,11 @@ void shown(State &all, Time from, Time to)
 	++counts.shown;
 	counts.waited += waited;
 	counts.late += late ? 1U : 0U;
+	const bool was_steady = all.steady >= steady_enough;
 	if (all.last_shown != 0) {
 		const auto refreshes = std::llround(between(all.last_shown, all.refresh) / all.period);
 		/* After longer there was nothing to draw. */
+		all.steady = refreshes <= 1 ? all.steady + 1 : 0;
 		if (refreshes <= 1)
 			++counts.after_one;
 		else if (refreshes == 2)
@@ -178,7 +184,7 @@ void shown(State &all, Time from, Time to)
 	}
 	all.last_shown = all.refresh;
 	if (all.follows)
-		change_lead(all, first_late, to);
+		change_lead(all, first_late && was_steady, to);
 	else if (all.android)
 		++all.watched;
 }

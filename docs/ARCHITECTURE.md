@@ -62,9 +62,15 @@ There are three ways to run guest code, and `host/port/tiered_engine.cpp` choose
 ### Code made ahead of time
 
 Kernarium rewrites Android's libraries into code that the engine can jump to: each memory access goes through the
-software MMU, and some registers are borrowed. `patches/kernarium/0006` makes that leaner. It borrows the registers that
-compilers use least, checks once for several accesses, and counts the time slice only at function entries
-and backward branches. The result is 2.5 instructions for one of Android's, 3.1 before.
+software MMU, and some registers are borrowed. `convert/` makes that leaner, for Android's libraries on the PC and for apps on the
+console. It borrows the registers that compilers use least. `plan.cpp` decides what each instruction needs:
+
+- One check serves several accesses to the stack or off one address, also across branches forward and copies of a register. Two
+  addresses can have a register at a time. Where a check fails, the code goes on in a second version that takes nothing for granted.
+- The time slice is counted where a branch leads back, where functions that call each other in a circle begin, and by each
+  branch to a register. So every loop pays, and most functions do not.
+- A call is a `BL` and a return a `RET` for the console's CPU too, so it foresees where the return leads.
+- `CPY` and `SET`, by which Android copies memory, are done in place up to 64 bytes.
 
 - `host/port/ahead_code.cpp` reads the file before the kernel starts, and kaiHEN maps it like the kernel.
 - It cannot run for the wrong code: the kernel says which pages cannot change (files on EROFS, and files on ext4 that no one
@@ -74,7 +80,8 @@ and backward branches. The result is 2.5 instructions for one of Android's, 3.1 
   that run, and `tools/record-code` says how that list is made.
 
 To make the file, unpack Kernarium's `…-aot.tar.gz` of the same release, get the libraries that its `manifest.json` lists out of a
-running Android with `adb pull`, and run `tools/convert-android.py`. `tools/make-aot.py` makes a slower one from Kernarium's own
+running Android with `adb pull`, and run `tools/convert-android.py`, which takes 40 s on a Mac. Kernarium's
+`tools/aot/rewrite.py` finds the functions there, `tools/convert-library.cpp` makes the code. `tools/make-aot.py` makes a slower one from Kernarium's own
 code, without the libraries.
 
 ### Code of apps
@@ -84,9 +91,9 @@ What apps bring along runs the slow way the first time, and the program makes co
 1. The JIT notes each place that it translates (`host/port/ran_code.hpp`), as only busy code gets that far.
 2. Linux knows the file at that address (`os-Ounce/app_code.c`). Only installed apps count, `/data/app`. It reads the file for
    the program too: apps have their libraries inside of the APK.
-3. `convert/` does what Kernarium's `tools/aot/rewrite.py` does, in C++ and only for the functions that ran: `library.cpp` finds them
-   by the table for unwinding the stack, `plan.cpp` decides what each instruction needs, `unit.cpp` writes the code. A million
-   instructions take 0.2 s on a Mac.
+3. `convert/` makes code of the functions that ran: `library.cpp` finds them by the table for unwinding the stack, `unit.cpp` writes
+   the code. A million instructions take 0.2 s on a Mac. After a change of the code, `own_version` in `library.cpp` goes up, and the
+   program makes each file again when its app is opened.
 4. `runtime/kernel/app_code.cpp` has the thread that does this once nothing new came for 15 s, or when the app is no longer in use. It
    runs behind the guest's CPUs. The file goes to `android/apps`, named after the hash of the library's first page.
 5. When code of that library is busy again, the file is loaded. 30 s after the app went to the background its memory is free again.
@@ -146,7 +153,8 @@ Virgl is Mesa's own driver interface, Gallium, sent through a queue. virglrender
   Linux. The console has no signal for its refresh (`vi` hangs in an application, VI2 has none), but a counter says when a
   picture has left the screen, and that is at a refresh. The driver reads it about each millisecond; `screen_horizon.cpp`
   gets those readings through the linker's `--wrap`. Each tick of Linux's timer then moves by up to 0.1 ms. How far the
-  beat is ahead gets less until a picture comes too late for its refresh. The log's `screen:` lines have what came of it; the
+  beat is ahead gets less until a picture comes too late for its refresh, after some that came at each one. A game that draws less
+  often does not count. The window declines a variable refresh rate, which libounce asks for by itself. The log's `screen:` lines have what came of it; the
   first 250 pictures are without it, to compare.
 - **One GPU session.** Horizon gives a program one at a time, so libounce's framebuffer is closed before the GPU opens. From then
   on the text screen is a picture that the renderer puts over the guest's.

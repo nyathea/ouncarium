@@ -42,6 +42,11 @@ void Assembler::branch(Label to)
 	refer(Kind::branch, to);
 }
 
+void Assembler::call(Label to)
+{
+	refer(Kind::branch, to, 0, 0, false, true);
+}
+
 void Assembler::branch_if(unsigned condition, Label to)
 {
 	refer(Kind::condition, to, 0, condition);
@@ -131,7 +136,7 @@ std::vector<std::uint32_t> Assembler::resolve()
 		const auto words = to - from;
 		switch (reference.kind) {
 		case Kind::branch:
-			put(at, {a64::branch(words)});
+			put(at, {a64::branch(words, reference.set)});
 			break;
 		case Kind::address:
 			put(at, {a64::page_address(reference.rt, (to >> 10) - (from >> 10)),

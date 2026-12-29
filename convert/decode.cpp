@@ -110,12 +110,38 @@ bool is_reserved(Kind kind, std::uint32_t word) noexcept
 		if (kind == Kind::access_register)
 			return (field(13, 3) & 2) == 0;
 		return !vector && rn != 31 && rn == rt;
+	case Kind::memory_copy: {
+		const auto form = copy_of(word);
+		if (form == Copy::other)
+			return false;
+		const auto rs = field(16, 5);
+		return word >> 30 != 0 || copy_stage(word) == 3 || rt == 31 || rn == 31 ||
+			rt == rn || rs == rt || rs == rn || (form != Copy::set && rs == 31);
+	}
 	default:
 		return false;
 	}
 }
 
 } // namespace
+
+Copy copy_of(std::uint32_t word) noexcept
+{
+	if ((word & 0x3fe00c00U) == 0x19c00400U)
+		return Copy::set;
+	if ((word & 0x3fe00c00U) == 0x1dc00400U)
+		return Copy::other;
+	if ((word & 0x3f200c00U) == 0x19000400U)
+		return Copy::up;
+	if ((word & 0x3f200c00U) == 0x1d000400U)
+		return Copy::both_ways;
+	return Copy::other;
+}
+
+unsigned copy_stage(std::uint32_t word) noexcept
+{
+	return word >> (copy_of(word) == Copy::set ? 14 : 22) & 3;
+}
 
 unsigned structure_bytes(Kind kind, std::uint32_t word) noexcept
 {

@@ -34,6 +34,7 @@ public:
 	[[nodiscard]] std::uint32_t &at(std::size_t index) { return words_[index]; }
 
 	void branch(Label to);
+	void call(Label to);
 	void branch_if(unsigned condition, Label to);
 	void branch_zero(unsigned rt, Label to, bool wide = true);
 	void branch_not_zero(unsigned rt, Label to, bool wide = true);

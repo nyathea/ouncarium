@@ -175,6 +175,10 @@ pipe_screen *create_screen(std::string_view)
 	const Result size = nwindowSetDimensions(nwindowGetDefault(), screen_width, screen_height);
 	if (R_FAILED(size))
 		(void)std::fprintf(stderr, "graphics: size of the screen: %#x\n", size);
+	/* Android's beat follows the screen's (runtime/kernel/beat.hpp), so the screen must not
+	 * follow Android's pictures. */
+	if (const Result rate = nwindowSetVrr(nwindowGetDefault(), false); R_FAILED(rate))
+		(void)std::fprintf(stderr, "graphics: rate of the screen: %#x\n", rate);
 	if (!nvkmd_nvgpu_native_acquire_default_platform()) {
 		(void)std::fprintf(stderr, "graphics: no memory for the GPU\n");
 		return nullptr;

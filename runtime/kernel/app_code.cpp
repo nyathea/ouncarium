@@ -317,12 +317,27 @@ void Maker::load(Entry &entry)
 		entry.given_up = true;
 		return;
 	}
-	auto functions = convert::functions_in({memory.code, memory.bytes});
+	auto [functions, is_old] = convert::functions_in({memory.code, memory.bytes});
+	if (functions && is_old) {
+		/* An earlier version of this program made it. Its functions are known, so the new
+		 * one is made at once, and this process still gets it. */
+		free_ahead_memory(memory);
+		entry.has_file = false;
+		for (const auto &one : *functions)
+			if (entry.wanted.emplace(one.start, one.end).second)
+				entry.wanted_instructions += (one.end - one.start) / 4;
+		make(entry);
+		if (entry.has_file) {
+			entry.newer = false;
+			load(entry);
+		}
+		return;
+	}
 	const auto number = functions ?
 		aot::add_blob(reinterpret_cast<const std::uint8_t *>(memory.code), memory.bytes) :
 		aot::no_blob;
 	if (number == aot::no_blob) {
-		/* Damaged, or of another version of this program. The next one takes its place. */
+		/* It is damaged. The next one takes its place. */
 		tell("app code: %s has to be made again", entry.name.c_str());
 		free_ahead_memory(memory);
 		entry.has_file = false;

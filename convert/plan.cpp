@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <map>
 #include <stdexcept>
+#include <utility>
 
 namespace ouncarium::convert {
 namespace {
@@ -194,6 +196,7 @@ Plan::Plan(const Input &input) : text_{input.text}
 	plan_charges();
 	for (auto &function : functions_)
 		plan_function(function);
+	origins_ = {};
 }
 
 std::optional<std::uint32_t> Plan::find(std::int64_t offset) const
@@ -210,9 +213,72 @@ std::optional<std::uint32_t> Plan::find(std::int64_t offset) const
 	return function.first + static_cast<std::uint32_t>(offset - function.range.start) / 4;
 }
 
+/* For each function a number that it shares with those that it leads to and that lead to it
+ * again, by direct branches or by going on at the next one. (Tarjan's strongly connected
+ * components.) */
+std::vector<std::uint32_t> Plan::find_cycles(const std::vector<std::uint32_t> &targets) const
+{
+	const auto count = static_cast<std::uint32_t>(functions_.size());
+	const auto function_of = [this](std::uint32_t site) {
+		return static_cast<std::uint32_t>(std::upper_bound(functions_.begin(),
+			functions_.end(), site, [](std::uint32_t at, const Function &function) {
+				return at < function.first;
+			}) - functions_.begin() - 1);
+	};
+	std::vector<std::uint32_t> group(count, nowhere), number(count, nowhere), low(count), open;
+	struct Visit final {
+		std::uint32_t function, site;
+	};
+	std::vector<Visit> visits;
+	std::uint32_t next = 0;
+	const auto enter = [&](std::uint32_t function) {
+		number[function] = low[function] = next++;
+		open.push_back(function);
+		visits.push_back({function, functions_[function].first});
+	};
+	for (std::uint32_t start = 0; start < count; ++start) {
+		if (number[start] == nowhere)
+			enter(start);
+		while (!visits.empty()) {
+			auto &[function, site] = visits.back();
+			const auto &range = functions_[function].range;
+			const auto end = functions_[function].first + (range.end - range.start) / 4;
+			while (site < end && (targets[site] == nowhere ||
+				(targets[site] >= functions_[function].first && targets[site] < end)))
+				++site;
+			const bool goes_on = function + 1 < count &&
+				functions_[function + 1].range.start == range.end;
+			if (site < end || (site == end && goes_on)) {
+				const auto to = site < end ? function_of(targets[site]) : function + 1;
+				if (number[to] == nowhere) {
+					enter(to);
+					continue;
+				}
+				if (group[to] == nowhere)
+					low[function] = std::min(low[function], number[to]);
+				++site;
+				continue;
+			}
+			const auto done = function;
+			visits.pop_back();
+			if (low[done] == number[done]) {
+				for (std::uint32_t member = nowhere; member != done;) {
+					member = open.back();
+					open.pop_back();
+					group[member] = done;
+				}
+			}
+			if (!visits.empty())
+				low[visits.back().function] =
+					std::min(low[visits.back().function], low[done]);
+		}
+	}
+	return group;
+}
+
 /* A charge point pays in advance for the longest run of instructions to the next one. Every
- * cycle has one: they are the starts of functions, what a branch leads back to and what is
- * called. An indirect branch pays for itself. */
+ * cycle has one: they are what a branch leads back to and what functions call that call each
+ * other in turn. A branch to a register pays for itself, so a call pays when it returns. */
 void Plan::plan_charges()
 {
 	enum class Flow : std::uint8_t { next, both, jump, call, away };
@@ -250,20 +316,38 @@ void Plan::plan_charges()
 			return {};
 		}
 	};
-	constexpr std::uint32_t nowhere = 0xffffffff;
 	std::vector<std::uint32_t> targets(sites_.size(), nowhere);
+	origins_.assign(sites_.size(), nowhere);
 	std::vector<bool> points(sites_.size());
 	for (const auto &function : functions_) {
-		points[function.first] = true;
 		auto offset = function.range.start;
 		for (auto at = function.first; offset < function.range.end; ++at, offset += 4) {
 			const auto target = target_of(at, offset);
 			if (!target)
 				continue;
 			targets[at] = *target;
+			if (sites_[at].kind == Kind::call || *target < function.first || *target <= at)
+				origins_[*target] = nowhere;
+			else if (!sites_[*target].target)
+				origins_[*target] = at;
 			sites_[*target].target = true;
-			if (sites_[at].kind == Kind::call || *target <= at)
+			if (sites_[at].kind != Kind::call && *target <= at)
 				points[*target] = true;
+		}
+	}
+	const auto cycles = find_cycles(targets);
+	for (std::uint32_t caller = 0; caller < functions_.size(); ++caller) {
+		const auto &function = functions_[caller];
+		const auto end = function.first + (function.range.end - function.range.start) / 4;
+		for (auto at = function.first; at < end; ++at) {
+			if (sites_[at].kind != Kind::call || targets[at] == nowhere)
+				continue;
+			const auto called = std::upper_bound(functions_.begin(), functions_.end(),
+				targets[at], [](std::uint32_t site, const Function &other) {
+					return site < other.first;
+				}) - functions_.begin() - 1;
+			if (cycles[static_cast<std::size_t>(called)] == cycles[caller])
+				points[targets[at]] = true;
 		}
 	}
 	std::vector<std::uint32_t> run(sites_.size());
@@ -306,6 +390,7 @@ Plan::Effect Plan::effect_of(const Site &site)
 		if (word == strip_link)
 			return simple(What::other, bit_of(30));
 		return simple(has_effect(word) ? What::ends : What::other);
+	case Kind::branch:
 	case Kind::condition_branch:
 	case Kind::compare_branch:
 	case Kind::test_branch:
@@ -376,6 +461,9 @@ Plan::Effect Plan::effect_of(const Site &site)
 	for (unsigned i = 0; i < fields.count; ++i)
 		if (fields.one[i].from == 0)
 			effect.writes |= fields.one[i].sp ? bit_of(rd) : no_zero(bit_of(rd));
+	/* MOV of a whole register. */
+	if ((word & 0xffe0ffe0U) == 0xaa0003e0U)
+		effect.copies = static_cast<std::uint8_t>(rs);
 	if (site.kind == Kind::addsub_imm && (effect.writes & bit_of(r31)) != 0 && rn == r31) {
 		const auto amount = static_cast<std::int32_t>(
 			(word >> 10 & 0xfff) << ((word >> 22 & 1) != 0 ? 12 : 0));
@@ -386,10 +474,11 @@ Plan::Effect Plan::effect_of(const Site &site)
 }
 
 /* Most accesses of compiled code go to the stack or to a few fields of one object. A
- * stretch of code that is entered only at its start checks the page once. What the accesses
- * after that rely on does not hold where the stretch is entered in its middle or the check
- * fails, so every instruction from the check to its last user exists twice: the second code
- * takes nothing for granted. */
+ * stretch of code checks the page once: it is entered only at its start, and all that branches
+ * into it is in it as well, before the place where it leads. What the accesses after a check
+ * rely on does not hold where the stretch is entered in its middle or the check fails, so every
+ * instruction from the check to its last user exists twice: the second code takes nothing for
+ * granted, and branches within it. */
 void Plan::plan_function(Function &function)
 {
 	std::vector<Step> stretch;
@@ -399,17 +488,25 @@ void Plan::plan_function(Function &function)
 		stretch.clear();
 		block = 0;
 	};
+	/* Behind a jump, code runs only when something branches there. */
+	bool behind_jump = false;
 	auto offset = function.range.start;
 	for (auto at = function.first; offset < function.range.end; ++at, offset += 4) {
 		const auto &site = sites_[at];
-		if (site.target || site.charge != 0 || offset % page_size == 0)
+		const auto start = stretch.empty() ? at : stretch.front().site;
+		const bool joins = site.target && origins_[at] != nowhere && origins_[at] >= start &&
+			origins_[at] < at;
+		if (site.charge != 0 || offset % page_size == 0 ||
+		    (site.target ? !joins : behind_jump))
 			close();
 		const auto effect = effect_of(site);
+		behind_jump = site.kind == Kind::branch;
 		if (effect.what == Effect::What::ends) {
 			close();
 			continue;
 		}
-		stretch.push_back({at, block, effect});
+		const bool inside = joins && !stretch.empty();
+		stretch.push_back({at, block, inside ? origins_[at] - start : nowhere, effect});
 		if (effect.what == Effect::What::branch)
 			++block;
 	}
@@ -449,7 +546,7 @@ void Plan::plan_stretch(const std::vector<Step> &stretch, Function &function)
 void Plan::plan_stack(const std::vector<Step> &stretch, Spans &spans)
 {
 	bool open = false;
-	std::uint32_t lead = 0, last = 0;
+	std::uint32_t lead = 0, last = 0, changed = 0;
 	std::int32_t low = 0, high = 0, moved = 0;
 	const auto close = [&] {
 		if (open) {
@@ -463,6 +560,12 @@ void Plan::plan_stack(const std::vector<Step> &stretch, Spans &spans)
 	};
 	for (std::uint32_t at = 0; at < stretch.size(); ++at) {
 		const auto &effect = stretch[at].effect;
+		/* What came after the first branch to here may not have run. */
+		if (stretch[at].origin != nowhere && open &&
+		    (lead > stretch[at].origin || changed > stretch[at].origin))
+			close();
+		if ((effect.writes & bit_of(r31)) != 0)
+			changed = at;
 		std::int32_t first = 0, end = 0;
 		if (effect.what == Effect::What::stack) {
 			first = effect.change;
@@ -496,36 +599,32 @@ void Plan::plan_stack(const std::vector<Step> &stretch, Spans &spans)
 		high = std::max(high, moved + end);
 		moved += effect.change;
 		last = at;
-		facts_[stretch[at].site] = {Fact::What::stack};
+		facts_[stretch[at].site] = {.what = Fact::What::stack, .host = host_stack};
 	}
 	close();
 }
 
 void Plan::plan_bases(const std::vector<Step> &stretch, Spans &spans)
 {
+	/* Registers with the same number have the same value. */
+	std::array<std::uint32_t, 31> values{}, written{};
+	std::uint32_t next = 0;
+	for (auto &value : values)
+		value = next++;
 	std::vector<Group> groups;
-	std::array<std::vector<Member>, 32> open;
-	const auto close = [&](unsigned base) {
-		auto &members = open[base];
-		/* A store after a branch may never run, and its page may be one that is only
-		 * read. */
-		const bool write = std::any_of(members.begin(), members.end(),
-			[&](const Member &member) {
-				return !member.load && member.block == members.front().block;
-			});
-		if (!write)
-			std::erase_if(members, [](const Member &member) { return !member.load; });
-		if (members.size() > 1)
-			groups.push_back({write, std::move(members)});
-		members.clear();
-	};
+	/* By value. */
+	std::map<std::uint32_t, Group> open;
 	for (std::uint32_t at = 0; at < stretch.size(); ++at) {
-		const auto &effect = stretch[at].effect;
+		const auto &[site, block, origin, effect] = stretch[at];
+		if (origin != nowhere)
+			for (unsigned guest = 0; guest < r31; ++guest)
+				if (written[guest] > origin)
+					values[guest] = next++;
 		if (effect.what == Effect::What::access && effect.base != r31 &&
-		    effect.change == 0) {
-			auto &members = open[effect.base];
-			const Member member{at, stretch[at].block, effect.at,
-				effect.at + effect.bytes, effect.load, stretch[at].site};
+		    effect.change == 0 && std::abs(effect.at) <= fact_span * 2 - 32) {
+			auto &members = open[values[effect.base]];
+			const Member member{at, block, effect.at, effect.at + effect.bytes,
+				effect.load, site};
 			if (!members.empty()) {
 				auto low = member.low, high = member.high;
 				for (const auto &other : members) {
@@ -533,76 +632,104 @@ void Plan::plan_bases(const std::vector<Step> &stretch, Spans &spans)
 					high = std::max(high, other.high);
 				}
 				if (at - members.back().at > fact_gap || high - low > fact_span)
-					close(effect.base);
+					groups.push_back(std::exchange(members, {}));
 			}
-			if (std::abs(member.low) <= fact_span * 2 - 32)
-				members.push_back(member);
+			members.push_back(member);
 		}
 		for (unsigned guest = 0; guest < r31; ++guest)
-			if ((effect.writes & bit_of(guest)) != 0 && !open[guest].empty())
-				close(guest);
+			if ((effect.writes & bit_of(guest)) != 0) {
+				values[guest] = effect.copies != r31 ? values[effect.copies] : next++;
+				written[guest] = at;
+			}
 	}
-	for (unsigned guest = 0; guest < r31; ++guest)
-		if (!open[guest].empty())
-			close(guest);
-	give_bases(std::move(groups), spans);
+	for (auto &[value, members] : open)
+		groups.push_back(std::move(members));
+	for (const auto host : {host_base, host_base2})
+		groups = give_base(std::move(groups), host, stretch, spans);
 }
 
-/* host_base serves one group at a time: the longest first. */
-void Plan::give_bases(std::vector<Group> groups, Spans &spans)
+/* A register serves one group at a time: the longest first. What it cannot serve comes back. */
+std::vector<Plan::Group> Plan::give_base(std::vector<Group> groups, unsigned host,
+	const std::vector<Step> &stretch, Spans &spans)
 {
 	Spans taken;
-	while (!groups.empty()) {
-		const auto best = std::min_element(groups.begin(), groups.end(),
+	/* Is the first one's check good for this one too? */
+	const auto holds = [&](const Member &first, const Member &member) {
+		for (auto at = first.at + 1; at <= member.at; ++at)
+			if (stretch[at].origin != nowhere && stretch[at].origin < first.at)
+				return false;
+		return std::none_of(taken.begin(), taken.end(), [&](const auto &span) {
+			return first.at <= span.second && span.first <= member.at;
+		});
+	};
+	/* Where a store is sure to run, the page has to be one that can be written. A page that
+	 * is only read must not be asked for that because of a store that may never run. */
+	const auto cut = [&](const Group &group, std::vector<Group> &pieces) {
+		Group piece;
+		bool write = false;
+		const auto close = [&] {
+			if (piece.size() > 1)
+				pieces.push_back(piece);
+			piece.clear();
+		};
+		for (const auto &member : group) {
+			if (!piece.empty() && !holds(piece.front(), member))
+				close();
+			if (piece.empty())
+				write = std::any_of(group.begin(), group.end(), [&](const Member &other) {
+					return !other.load && other.at >= member.at &&
+						other.block == member.block && holds(member, other);
+				});
+			if (!member.load && !write) {
+				close();
+				write = true;
+			}
+			if (holds(member, member))
+				piece.push_back(member);
+		}
+		close();
+	};
+	std::vector<Group> pieces;
+	for (const auto &group : groups)
+		cut(group, pieces);
+	while (!pieces.empty()) {
+		const auto best = std::min_element(pieces.begin(), pieces.end(),
 			[](const Group &a, const Group &b) {
-				if (a.members.size() != b.members.size())
-					return a.members.size() > b.members.size();
-				return a.members.front().at < b.members.front().at;
+				if (a.size() != b.size())
+					return a.size() > b.size();
+				return a.front().at < b.front().at;
 			});
 		const auto group = std::move(*best);
-		groups.erase(best);
-		std::vector<std::vector<Member>> pieces(1);
-		for (const auto &member : group.members) {
-			const bool inside = std::any_of(taken.begin(), taken.end(),
-				[&](const auto &span) {
-					return span.first <= member.at && member.at <= span.second;
-				});
-			if (inside || (!pieces.back().empty() &&
-				    std::any_of(taken.begin(), taken.end(), [&](const auto &span) {
-					    return pieces.back().back().at < span.first &&
-						    span.first < member.at;
-				    })))
-				pieces.emplace_back();
-			if (!inside)
-				pieces.back().push_back(member);
-		}
-		std::erase_if(pieces, [](const auto &piece) { return piece.size() < 2; });
-		if (pieces.size() != 1 || pieces[0].size() != group.members.size()) {
-			for (auto &piece : pieces) {
-				const bool stores = std::any_of(piece.begin(), piece.end(),
-					[&](const Member &member) {
-						return !member.load &&
-							member.block == piece.front().block;
-					});
-				if (!stores)
-					std::erase_if(piece,
-						[](const Member &member) { return !member.load; });
-				if (piece.size() > 1)
-					groups.push_back({stores, std::move(piece)});
-			}
+		pieces.erase(best);
+		if (std::any_of(taken.begin(), taken.end(), [&](const auto &span) {
+			return group.front().at <= span.second && span.first <= group.back().at;
+		})) {
+			cut(group, pieces);
 			continue;
 		}
-		const auto &members = group.members;
-		Fact lead{Fact::What::base, true, group.write, members[0].low, members[0].high};
-		for (const auto &member : members) {
+		Fact lead{.what = Fact::What::base, .lead = true,
+			.write = std::any_of(group.begin(), group.end(), [&](const Member &member) {
+				return !member.load && member.block == group.front().block;
+			}), .host = static_cast<std::uint8_t>(host), .low = group[0].low,
+			.high = group[0].high};
+		for (const auto &member : group) {
 			lead.low = std::min(lead.low, member.low);
 			lead.high = std::max(lead.high, member.high);
-			facts_[member.site] = {Fact::What::base};
+			facts_[member.site] = {.what = Fact::What::base, .host = lead.host};
 		}
-		facts_[members[0].site] = lead;
-		taken.emplace_back(members.front().at, members.back().at);
+		facts_[group[0].site] = lead;
+		taken.emplace_back(group.front().at, group.back().at);
 	}
 	spans.insert(spans.end(), taken.begin(), taken.end());
+	std::vector<Group> rest;
+	for (auto &group : groups) {
+		std::erase_if(group, [this](const Member &member) {
+			return facts_[member.site].what != Fact::What::none;
+		});
+		if (group.size() > 1)
+			rest.push_back(std::move(group));
+	}
+	return rest;
 }
 
 } // namespace ouncarium::convert

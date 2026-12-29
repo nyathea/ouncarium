@@ -19,8 +19,9 @@ inline constexpr std::uint32_t page_size = 4096;
 /* Where the guest's registers are while converted code runs. Those that compiled code uses
  * least live in the frame and give their host registers away. */
 inline constexpr unsigned host_sp = 5, host_tlb = 6, host_budget = 7;
-/* The host address of the byte at SP, or no_stack, and of a base that accesses share. */
-inline constexpr unsigned host_stack = 14, host_base = 15;
+/* The host address of the byte at SP, or no_stack, and of two bases that accesses share. The
+ * second one's register is not saved for a call into the program: no check holds after one. */
+inline constexpr unsigned host_stack = 14, host_base = 15, host_base2 = 18;
 inline constexpr unsigned t0 = 26, t1 = 27, t2 = 28;
 inline constexpr std::uint32_t no_stack = 0xfff;
 /* The register number for SP or the zero register. */
@@ -51,6 +52,8 @@ struct Fact final {
 	What what{};
 	bool lead{};
 	bool write{};
+	/* The register with the host address. */
+	std::uint8_t host{};
 	std::int32_t low{};
 	std::int32_t high{};
 };
@@ -154,10 +157,15 @@ private:
 		std::int32_t at{}, bytes{}, change{};
 		/* The registers it writes, r31 for SP. */
 		std::uint32_t writes{};
+		/* It copies this register to the one that it writes. */
+		std::uint8_t copies{31};
 	};
+	static constexpr std::uint32_t nowhere = 0xffffffff;
 	struct Step final {
 		std::uint32_t site;
 		std::uint32_t block;
+		/* The first step that branches here, or nowhere. */
+		std::uint32_t origin;
 		Effect effect;
 	};
 	struct Member final {
@@ -167,24 +175,28 @@ private:
 		bool load;
 		std::uint32_t site;
 	};
-	struct Group final {
-		bool write;
-		std::vector<Member> members;
-	};
+	/* Accesses off one address. */
+	using Group = std::vector<Member>;
 	using Spans = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
 
 	void plan_charges();
+	[[nodiscard]] std::vector<std::uint32_t> find_cycles(
+		const std::vector<std::uint32_t> &targets) const;
 	[[nodiscard]] static Effect effect_of(const Site &site);
 	void plan_function(Function &function);
 	void plan_stretch(const std::vector<Step> &stretch, Function &function);
 	void plan_stack(const std::vector<Step> &stretch, Spans &spans);
 	void plan_bases(const std::vector<Step> &stretch, Spans &spans);
-	void give_bases(std::vector<Group> groups, Spans &spans);
+	[[nodiscard]] std::vector<Group> give_base(std::vector<Group> groups, unsigned host,
+		const std::vector<Step> &stretch, Spans &spans);
 
 	Range text_;
 	std::vector<Function> functions_;
 	std::vector<Site> sites_;
 	std::vector<Fact> facts_;
+	/* While it plans: the first instruction that branches to each, if all that do come before
+	 * it in its function. */
+	std::vector<std::uint32_t> origins_;
 };
 
 } // namespace ouncarium::convert

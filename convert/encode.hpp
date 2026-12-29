@@ -105,6 +105,35 @@ namespace ouncarium::convert::a64 {
 	return 0xaa000000U | (rm << 16) | (31U << 5) | rd;
 }
 
+/* rd = `ones` low bits set. */
+[[nodiscard]] constexpr std::uint32_t move_ones(unsigned rd, unsigned ones)
+{
+	return 0xb2400000U | ((ones - 1) << 10) | (31U << 5) | rd;
+}
+
+[[nodiscard]] constexpr std::uint32_t either(unsigned rd, unsigned rn, unsigned rm,
+	unsigned left = 0)
+{
+	return 0xaa000000U | (rm << 16) | (left << 10) | (rn << 5) | rd;
+}
+
+[[nodiscard]] constexpr std::uint32_t compare(unsigned rn, unsigned rm)
+{
+	return 0xeb00001fU | (rm << 16) | (rn << 5);
+}
+/* CCMP with a number: the flags are `flags` when the condition is not met. */
+[[nodiscard]] constexpr std::uint32_t compare_if(unsigned condition, unsigned rn,
+	unsigned number, unsigned flags)
+{
+	return 0xfa400800U | (number << 16) | (condition << 12) | (rn << 5) | flags;
+}
+/* rd = the condition is met ? rn : rm */
+[[nodiscard]] constexpr std::uint32_t select(unsigned rd, unsigned condition, unsigned rn,
+	unsigned rm)
+{
+	return 0x9a800000U | (rm << 16) | (condition << 12) | (rn << 5) | rd;
+}
+
 /* Loads and stores of 1 << size bytes. */
 [[nodiscard]] constexpr std::uint32_t access(unsigned rt, unsigned rn, std::uint64_t at,
 	unsigned size, bool load)
@@ -138,6 +167,14 @@ namespace ouncarium::convert::a64 {
 [[nodiscard]] constexpr std::uint32_t store_b(unsigned rt, unsigned rn, std::uint64_t at)
 {
 	return access(rt, rn, at, 0, false);
+}
+
+/* LDUR and STUR of 1 << size bytes. */
+[[nodiscard]] constexpr std::uint32_t access_near(unsigned rt, unsigned rn, int at,
+	unsigned size, bool load)
+{
+	return (size << 30) | 0x38000000U | (load ? 1U << 22 : 0U) |
+		(fit_signed(at, 9) << 12) | (rn << 5) | rt;
 }
 
 /* LDUR of a word. */
@@ -215,11 +252,15 @@ inline constexpr std::uint32_t nothing = 0xd503201fU;
 {
 	return 0xd61f0000U | (rn << 5);
 }
+[[nodiscard]] constexpr std::uint32_t return_to(unsigned rn)
+{
+	return 0xd65f0000U | (rn << 5);
+}
 
 /* The distances of these are in words. */
-[[nodiscard]] constexpr std::uint32_t branch(std::int64_t words)
+[[nodiscard]] constexpr std::uint32_t branch(std::int64_t words, bool link = false)
 {
-	return 0x14000000U | fit_signed(words, 26);
+	return (link ? 0x94000000U : 0x14000000U) | fit_signed(words, 26);
 }
 [[nodiscard]] constexpr std::uint32_t branch_if(unsigned condition, std::int64_t words)
 {

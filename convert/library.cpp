@@ -72,7 +72,7 @@ struct Own final {
 	std::uint32_t sum;
 };
 constexpr char own_magic[4] = {'A', 'P', 'P', 'S'};
-constexpr std::uint32_t own_version = 1;
+constexpr std::uint32_t own_version = 2;
 
 [[nodiscard]] std::uint64_t digest_of(std::span<const std::byte, page> of)
 {
@@ -370,13 +370,13 @@ Made make_file(const Library &library, std::span<const Range> functions, const R
 	return {instructions, size, pages.size(), unit.steps};
 }
 
-std::optional<std::vector<Range>> functions_in(std::span<const std::byte> file)
+Functions functions_in(std::span<const std::byte> file)
 {
 	const auto own = take<Own>(file, own_at);
 	if (file.size() < enter_at || file.size() % page != 0 ||
 	    std::memcmp(file.data(), magic, sizeof(magic)) != 0 ||
 	    std::memcmp(own.magic, own_magic, sizeof(own_magic)) != 0 ||
-	    own.version != own_version || own.functions_at > file.size() ||
+	    own.version == 0 || own.version > own_version || own.functions_at > file.size() ||
 	    own.functions > (file.size() - own.functions_at) / sizeof(Range))
 		return {};
 	std::array<std::byte, own_at + 24> front;
@@ -390,7 +390,7 @@ std::optional<std::vector<Range>> functions_in(std::span<const std::byte> file)
 	if (!functions.empty())
 		std::memcpy(functions.data(), file.data() + own.functions_at,
 			functions.size() * sizeof(Range));
-	return functions;
+	return {std::move(functions), own.version != own_version};
 }
 
 } // namespace ouncarium::convert

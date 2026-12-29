@@ -80,7 +80,13 @@ struct Made final {
 /* What making a file takes at most for each instruction, with the file itself. */
 inline constexpr std::size_t bytes_per_instruction = 120;
 
-/* The functions in such a file, if it is whole and of the kind that this program makes. */
-[[nodiscard]] std::optional<std::vector<Range>> functions_in(std::span<const std::byte> file);
+struct Functions final {
+	/* None when the file is not whole or of another kind. */
+	std::optional<std::vector<Range>> functions;
+	/* An earlier version of this program made it: better code can be made now. */
+	bool is_old{};
+};
+/* The functions in such a file. */
+[[nodiscard]] Functions functions_in(std::span<const std::byte> file);
 
 } // namespace ouncarium::convert

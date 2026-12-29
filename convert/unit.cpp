@@ -12,6 +12,7 @@
 #include <initializer_list>
 #include <map>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -26,14 +27,19 @@ constexpr std::uint32_t frame_size = 0x130;
 constexpr std::uint32_t slot_cpu = 0xa0, slot_bias = 0xa8, slot_pages = 0xb0,
 	slot_budget = 0xb8, slot_table = 0xc0, slot_link = 0xc8, slot_branches = 0xd0;
 /* What the program gives an entry (CrossTable in aot_runtime.hpp). */
-constexpr std::uint32_t call_refill = 0, call_lookup = 8, call_cross = 24, call_branches = 32;
+constexpr std::uint32_t call_refill = 0, call_lookup = 8, call_copy = 16, call_cross = 24,
+	call_branches = 32;
 constexpr std::uint32_t cross_bias = 16, cross_pages = 24;
 constexpr unsigned branch_bits = 10;
 /* What the calls into the program save: x0 to x17, x30, NZCV and q0 to q31. */
 constexpr std::uint32_t saved_size = 0x2a0;
 /* And below that, for an access that crosses a page, x19 to x25 and x29. */
 constexpr std::uint32_t crossing_size = 64;
-constexpr std::uint32_t indirect_charge = 12;
+/* What a branch to a register pays: about as much as runs up to the next one. */
+constexpr std::uint32_t indirect_charge = 24;
+
+/* Farther fields are too often in the page after their object's. */
+constexpr std::int64_t near_field = 256;
 
 enum : std::uint32_t { why_budget, why_branch, why_step, why_call };
 constexpr std::uint32_t absolute = 0x100;
@@ -117,8 +123,9 @@ void restore_state(Assembler &code)
 
 class Writer final {
 public:
-	explicit Writer(const Input &input)
-		: plan_{input}, table_base_{input.text.start}, table_end_{input.text.end}
+	Writer(const Input &input, std::vector<std::uint32_t> *sizes)
+		: plan_{input}, table_base_{input.text.start}, table_end_{input.text.end},
+		  sizes_{sizes}
 	{
 		code_.new_labels(3 * plan_.size());
 		/* What it takes for each instruction, and for the rest. */
@@ -132,7 +139,8 @@ public:
 private:
 	enum Exit : unsigned {
 		exit_budget, exit_branch, exit_step, exit_call, exit_branch_absolute,
-		refill_failed, probe_refill, indirect, indirect_link, stack_changed, table, exits
+		exit_budget_absolute, refill_failed, probe_refill, indirect, indirect_link,
+		stack_changed, table, exits
 	};
 
 	/* Where the code of an instruction begins: behind the charge, with it, and its second
@@ -150,9 +158,12 @@ private:
 	}
 
 	void write_exits();
+	void write_jumps(bool link);
 	void write_probes();
+	void write_copies();
 	void write_function(const Function &function);
 	void write_second(const Function &function, const Range &region);
+	void write_calls();
 	void write_stubs();
 	[[nodiscard]] std::set<std::uint32_t> far_groups() const;
 	void write_rows(const std::set<std::uint32_t> &groups);
@@ -171,6 +182,7 @@ private:
 	[[nodiscard]] Label go_to(std::int64_t target);
 	[[nodiscard]] Label leave_to(std::int64_t target);
 	void test_page(std::int64_t target);
+	void test_page_in(unsigned pages, std::int64_t target);
 	void exit_to(std::int64_t offset, Exit how);
 	void add_base(unsigned to, unsigned from);
 	void find_entry(unsigned off, unsigned table, unsigned page, Label none);
@@ -190,11 +202,13 @@ private:
 	bool write_ordered();
 	bool write_atomic();
 	bool write_exclusive();
+	bool write_copy_of_memory();
 
 	void check_stack(const Fact &fact);
 	void check_base(const Fact &fact, unsigned base);
 	void probe(unsigned address, unsigned total, bool write, bool stack = false,
 		bool within = false, bool whole = true);
+	void probe_base(unsigned base, std::uint32_t reach, bool write, bool whole);
 	void probe_aligned(unsigned base, unsigned bytes, bool write);
 	void guard_stack();
 	void new_stack();
@@ -217,14 +231,20 @@ private:
 		return scratch;
 	}
 	void materialize(unsigned host, std::uint64_t address);
+	/* The same when `host` has the library's place already. */
+	void add_address(unsigned host, std::uint64_t address);
+	void call(std::int64_t target);
 	void add_offset(unsigned to, unsigned from, std::int64_t offset);
 
 	Plan plan_;
 	std::uint32_t table_base_, table_end_;
+	std::vector<std::uint32_t> *sizes_;
 	Assembler code_;
 	std::array<Label, exits> exits_{};
 	/* By whether it stores, the size and whether it is off SP. */
 	std::map<std::tuple<bool, unsigned, bool>, Label> probes_;
+	/* By the form, the registers of the destination, the count and the source. */
+	std::map<std::tuple<Copy, unsigned, unsigned, unsigned>, Label> copies_;
 	struct Entry final {
 		std::uint32_t site;
 		std::uint32_t offset;
@@ -239,6 +259,15 @@ private:
 
 	/* Of the function at hand: what follows its code. */
 	std::map<std::int64_t, Label> no_budget_, to_other_page_, out_, misaligned_;
+	/* Calls: where to, or the routine for one by a register. */
+	struct Call final {
+		Label stub;
+		std::uint32_t site;
+		std::uint32_t offset;
+		std::int64_t target;
+	};
+	static constexpr std::int64_t by_register = INT64_MIN;
+	std::vector<Call> calls_;
 	std::vector<std::pair<std::uint32_t, Label>> stepping_;
 
 	/* The instruction at hand. */
@@ -270,6 +299,9 @@ Label Writer::go_to(std::int64_t target)
 	const auto site = plan_.find(target);
 	if (!site)
 		return leave_to(target);
+	/* What takes a check for granted is for those that made it. */
+	if (second_ && plan_.site(*site).inner)
+		return second(*site);
 	if (target / page_size == offset_ / page_size)
 		return direct(*site);
 	const auto [found, is_new] = to_other_page_.try_emplace(target);
@@ -291,13 +323,20 @@ Label Writer::leave_to(std::int64_t target)
 
 void Writer::test_page(std::int64_t target)
 {
-	auto page = static_cast<std::uint32_t>(target - table_base_) / page_size;
 	word(load_x(t0, r31, slot_pages));
+	test_page_in(t0, target);
+}
+
+/* `pages` has the address of the pages' states. Changes T0. */
+void Writer::test_page_in(unsigned pages, std::int64_t target)
+{
+	auto page = static_cast<std::uint32_t>(target - table_base_) / page_size;
 	if (page >= 4096) {
-		word(add_number(t0, t0, page >> 12, false, true));
+		word(add_number(t0, pages, page >> 12, false, true));
+		pages = t0;
 		page &= 0xfff;
 	}
-	word(load_b(t0, t0, page));
+	word(load_b(t0, pages, page));
 	code_.branch_zero(t0, leave_to(target), false);
 }
 
@@ -305,6 +344,11 @@ void Writer::test_page(std::int64_t target)
 void Writer::materialize(unsigned host, std::uint64_t address)
 {
 	word(load_x(host, r31, slot_bias));
+	add_address(host, address);
+}
+
+void Writer::add_address(unsigned host, std::uint64_t address)
+{
 	if (address >= 1U << 24) {
 		const auto scratch = host != t1 ? t1 : t2;
 		word(move_number(scratch, address & 0xffff));
@@ -367,8 +411,8 @@ void Writer::check_base(const Fact &fact, unsigned guest)
 	}
 	word(take_bits(t2, first, 12, 14));
 	word(add(t2, host_tlb, t2, 5));
-	word(load_pair(t1, host_base, t2, fact.write ? 16 : 0));
-	word(add(host_base, host_base, base));
+	word(load_pair(t1, fact.host, t2, fact.write ? 16 : 0));
+	word(add(fact.host, fact.host, base));
 	auto last = base;
 	if (fact.high != 1) {
 		add_offset(t0, base, fact.high - 1);
@@ -396,18 +440,32 @@ void Writer::probe(unsigned address, unsigned total, bool write, bool stack, boo
 		probe_place_ = code_.size() - 1;
 		return;
 	}
-	auto last = address;
-	if (total > 1 && !within) {
-		word(add_number(t1, address, total - 1));
-		last = t1;
-	}
-	word(take_bits(t2, last, 12, 14));
+	probe_base(address, within ? 1 : total, write, whole);
+}
+
+/* T2 = the host address of the byte at `base`, or without `whole` the distance to it. The
+ * `reach` bytes from there have to lie in its page. Changes T1, and T0 except for a `base`
+ * there that is not `whole`. */
+void Writer::probe_base(unsigned base, std::uint32_t reach, bool write, bool whole)
+{
+	/* The next page has another entry with another page's number, so one entry tells
+	 * whether both ends are in its page. The CPU looks it up by the first byte, which is
+	 * there earlier than the last. */
+	const bool last_first = reach > 1 && base == t0 && !whole;
+	if (last_first)
+		word(add_number(t1, base, reach - 1));
+	word(take_bits(t2, last_first ? t1 : base, 12, 14));
 	word(add(t2, host_tlb, t2, 5));
 	word(load_pair(t1, t2, t2, write ? 16 : 0));
-	word(exclusive_or(t1, t1, address, 12));
-	code_.branch_not_zero(t1, second(at_));
 	if (whole)
-		word(add(t2, t2, address));
+		word(add(t2, t2, base));
+	auto other = base;
+	if (reach > 1 && !last_first) {
+		word(add_number(t0, base, reach - 1));
+		other = t0;
+	}
+	word(exclusive_or(t1, t1, other, 12));
+	code_.branch_not_zero(t1, second(at_));
 }
 
 /* For an access that has to be aligned: at another address the engine decides. */
@@ -424,7 +482,7 @@ void Writer::probe_aligned(unsigned base, unsigned bytes, bool write)
 			code_.branch_not_zero(t1, second(at_));
 		}
 	}
-	probe(address, bytes, write);
+	probe(address, bytes, write, false, true);
 }
 
 /* Converted code runs with an SP that is a multiple of 16: the engine checks every access
@@ -546,10 +604,12 @@ bool Writer::write_thread_pointer()
 bool Writer::write_branch()
 {
 	const auto kind = plan_.site(at_).kind;
-	if (kind == Kind::branch || kind == Kind::call) {
-		if (kind == Kind::call)
-			materialize(30, std::uint64_t{offset_} + 4);
+	if (kind == Kind::branch) {
 		code_.branch(go_to(offset_ + distance(word_, 0, 26)));
+		return false;
+	}
+	if (kind == Kind::call) {
+		call(offset_ + distance(word_, 0, 26));
 		return false;
 	}
 	if (kind == Kind::condition_branch) {
@@ -572,24 +632,28 @@ bool Writer::write_branch()
 	return true;
 }
 
+/* The CPU foresees where a return leads when it saw the call: BL here, and RET in the routine
+ * for returns. In between, a stub gives x30 the guest's address. */
+void Writer::call(std::int64_t target)
+{
+	calls_.push_back({code_.new_label(), at_, offset_, target});
+	code_.call(calls_.back().stub);
+}
+
 bool Writer::write_indirect()
 {
 	const auto rn = word_ >> 5 & 31;
-	const bool call = plan_.site(at_).kind == Kind::call_register;
-	const auto [found, is_new] = no_budget_.try_emplace(offset_);
-	if (is_new)
-		found->second = code_.new_label();
-	word(add_number(host_budget, host_budget, indirect_charge, true));
-	code_.branch_bit(host_budget, 63, true, found->second);
+	const bool is_call = plan_.site(at_).kind == Kind::call_register;
 	/* Most go through x30, which has a routine of its own. */
-	const bool link = rn == 30 && !call;
+	const bool link = rn == 30 && !is_call;
 	if (rn != r31 && slot_of(rn) != 0)
 		load_guest(t0, rn);
 	else if (!link)
 		word(move(t0, rn));
-	if (call)
-		materialize(30, std::uint64_t{offset_} + 4);
-	code_.branch(exits_[link ? indirect_link : indirect]);
+	if (is_call)
+		call(by_register);
+	else
+		code_.branch(exits_[link ? indirect_link : indirect]);
 	return false;
 }
 
@@ -613,16 +677,11 @@ bool Writer::write_address()
 /* An access whose page a check has seen: the guest's instruction off another register. */
 bool Writer::write_shared(const Access &access, const Fact &fact)
 {
-	auto host = host_stack;
-	if (fact.what == Fact::What::stack) {
-		if (fact.lead)
-			check_stack(fact);
-	} else {
-		if (fact.lead)
-			check_base(fact, access.base);
-		host = host_base;
-	}
-	auto patched = (word_ & ~(31U << 5)) | host << 5;
+	if (fact.lead && fact.what == Fact::What::stack)
+		check_stack(fact);
+	else if (fact.lead)
+		check_base(fact, access.base);
+	auto patched = (word_ & ~(31U << 5)) | std::uint32_t{fact.host} << 5;
 	std::array<std::pair<unsigned, unsigned>, 2> borrowed{};
 	unsigned count = 0;
 	if (!access.vector) {
@@ -674,8 +733,16 @@ bool Writer::write_access()
 	/* A stack access inside 16 bytes that begin at a multiple of 16 crosses no page. */
 	const bool within = stack && !index && access.total > 1 &&
 		(offset & 15) + access.total <= 16;
+	/* A field near its object's start: the check is of the bytes from there to its end, and
+	 * the guest's instruction keeps the offset. Where those cross a page, the second code
+	 * has a closer look. */
+	const bool keeps_offset = !second_ && access.form == Form::offset && offset > 0 &&
+		offset <= near_field && access.total > 1 && !within;
 	unsigned address = t0;
-	if (literal) {
+	if (keeps_offset) {
+		probe_base(homeless_base ? value_of(access.base, t0) : base,
+			static_cast<std::uint32_t>(offset) + access.total, !access.load, true);
+	} else if (literal) {
 		materialize(t0, static_cast<std::uint64_t>(offset_ + distance(word_, 5, 19)));
 	} else {
 		if (homeless_base)
@@ -693,7 +760,8 @@ bool Writer::write_access()
 			add_offset(t0, host, offset);
 		}
 	}
-	probe(address, access.total, !access.load, stack, within, access.pair);
+	if (!keeps_offset)
+		probe(address, access.total, !access.load, stack, within, access.pair);
 	if (access.pair) {
 		const auto rt = homeless_rt ? t0 : access.rt;
 		const auto rt2 = !homeless_rt2 ? access.rt2 : homeless_rt ? t1 : t0;
@@ -703,8 +771,9 @@ bool Writer::write_access()
 			if (homeless_rt2)
 				load_guest(rt2, access.rt2);
 		}
-		word((word_ & (3U << 30 | 1U << 26 | 1U << 22)) | 5U << 27 | 2U << 23 | rt2 << 10 |
-			t2 << 5 | rt);
+		const auto imm = keeps_offset ? word_ & 127U << 15 : 0U;
+		word((word_ & (3U << 30 | 1U << 26 | 1U << 22)) | 5U << 27 | 2U << 23 | imm |
+			rt2 << 10 | t2 << 5 | rt);
 		if (access.load) {
 			if (homeless_rt)
 				store_guest(rt, access.rt);
@@ -724,9 +793,13 @@ bool Writer::write_access()
 					(form == 2 ? 3U : 1U) << 22 :
 				(form == 1 ? 3U : 2U) << 30 | (form == 2 ? 2U : 1U) << 22;
 		}
-		word(what | 7U << 27 |
-			(second_ ? 1U << 24 : 1U << 21 | address << 16 | 3U << 13 | 2U << 10) |
-			t2 << 5 | rt);
+		if (keeps_offset)
+			word((word_ & ~0x3ffU) | t2 << 5 | rt);
+		else
+			word(what | 7U << 27 |
+				(second_ ? 1U << 24 :
+					   1U << 21 | address << 16 | 3U << 13 | 2U << 10) |
+				t2 << 5 | rt);
 		if (homeless_rt && access.load)
 			store_guest(t1, access.rt);
 	}
@@ -822,7 +895,9 @@ bool Writer::write_atomic()
 }
 
 /* A load notes the host address and the value, as both engines do, and the store is one
- * compare-and-swap of that value. So a pair may be cut anywhere. */
+ * compare-and-swap of that value. So a pair may be cut anywhere. The value may have changed and
+ * come back since the load, as that of a lock does. A store-exclusive would fail then. This one
+ * does not, so it is always an acquire: nothing that the lock guards was read before it. */
 bool Writer::write_exclusive()
 {
 	const auto what = exclusive_of(word_);
@@ -853,7 +928,7 @@ bool Writer::write_exclusive()
 	word(load_x(t1, t0, UML_GADGET_CPU_EXCLUSIVE_VALUE));
 	if (homeless_rt)
 		load_guest(t0, rt);
-	word(0x08a07c00U | (word_ & 0xc0008000U) | t1 << 16 | t2 << 5 | (homeless_rt ? t0 : rt));
+	word(0x08e07c00U | (word_ & 0xc0008000U) | t1 << 16 | t2 << 5 | (homeless_rt ? t0 : rt));
 	word(load_x(t0, r31, slot_cpu));
 	word(load_x(t0, t0, UML_GADGET_CPU_EXCLUSIVE_VALUE));
 	word(exclusive_or(t1, t1, t0));
@@ -867,6 +942,74 @@ bool Writer::write_exclusive()
 		if (homeless_rs)
 			store_guest(t1, rs);
 	}
+	return true;
+}
+
+/* Copies and fills of memory. The guest's CPU does all of it in the last of the three
+ * instructions, as option B of the architecture has it: the first puts the registers and the
+ * flags as that wants them, the second has nothing to do. */
+bool Writer::write_copy_of_memory()
+{
+	const auto form = copy_of(word_);
+	if (form == Copy::other)
+		return step();
+	const auto rd = word_ & 31, rn = word_ >> 5 & 31, rs = word_ >> 16 & 31;
+	const auto stage = copy_stage(word_);
+	if (stage == 2) {
+		for (const auto guest : {rd, rn, rs})
+			if (guest != r31 && slot_of(guest) != 0)
+				return step();
+		const auto [found, is_new] = copies_.try_emplace({form, rd, rn, rs});
+		if (is_new)
+			found->second = code_.new_label();
+		const auto place = offset_ - table_base_;
+		word(near_address(t0, place >> 16 != 0 ? 16 : 12));
+		word(move_number(t1, place & 0xffff));
+		if (place >> 16 != 0)
+			word(move_keep(t1, place >> 16, 1));
+		code_.branch(found->second);
+		return true;
+	}
+	const bool both_ways = form == Copy::both_ways;
+	std::array<unsigned, 3> host{rn, rd, rs};
+	unsigned borrowed = r31;
+	for (auto &one : std::span{host}.first(both_ways ? 3 : 1)) {
+		if (slot_of(one) == 0)
+			continue;
+		if (borrowed != r31 && stage == 0)
+			return step();
+		borrowed = std::exchange(one, t1);
+	}
+	if (stage == 1)
+		return true;
+	enum : unsigned { not_equal = 1, lower = 3, not_higher = 9 };
+	if (borrowed != r31)
+		load_guest(t1, borrowed);
+	const auto [count, to, from] = host;
+	/* No more than the architecture lets one do. */
+	word(move_ones(t0, both_ways ? 55 : 63));
+	word(compare(count, t0));
+	word(select(count, not_higher, count, t0));
+	if (both_ways) {
+		/* From the end when the destination begins inside the source. */
+		word(and_low(t0, from, 56));
+		word(and_low(t2, to, 56));
+		word(subtract(t2, t2, t0));
+		word(compare(t2, count));
+		word(compare_if(lower, t2, 0, 4));
+		word(add(t0, from, count));
+		word(select(from, not_equal, t0, from));
+		word(add(t0, to, count));
+		word(select(to, not_equal, t0, to));
+		word(move_number(t0, 0x2000, 1));
+		word(move_number(t2, 0xa000, 1));
+		word(select(t0, not_equal, t2, t0));
+	} else {
+		word(move_number(t0, 0x2000, 1));
+	}
+	word(write_system(nzcv, t0));
+	if (borrowed != r31)
+		store_guest(t1, borrowed);
 	return true;
 }
 
@@ -923,6 +1066,8 @@ bool Writer::write_site()
 		return write_ordered();
 	case Kind::atomic:
 		return write_atomic();
+	case Kind::memory_copy:
+		return write_copy_of_memory();
 	default:
 		break;
 	}
@@ -941,6 +1086,7 @@ void Writer::write_function(const Function &function)
 	out_.clear();
 	misaligned_.clear();
 	stepping_.clear();
+	calls_.clear();
 	const auto count = (function.range.end - function.range.start) / 4;
 	/* A computed jump may land anywhere in a function that has one. */
 	bool computed = false;
@@ -951,6 +1097,7 @@ void Writer::write_function(const Function &function)
 	for (at_ = function.first; at_ < function.first + count; ++at_, offset_ += 4) {
 		const auto &site = plan_.site(at_);
 		word_ = site.word;
+		const auto before = code_.size();
 		if (offset_ % page_size == 0 && at_ != function.first && goes_on)
 			test_page(offset_);
 		if (site.charge != 0) {
@@ -961,19 +1108,46 @@ void Writer::write_function(const Function &function)
 			word(add_number(host_budget, host_budget, site.charge, true));
 			code_.branch_bit(host_budget, 63, true, found->second);
 		}
-		if (!site.inner)
+		if (!site.inner || site.target)
 			code_.here(inside(at_));
 		if (!site.inner || computed)
 			entries_.push_back({at_, offset_});
 		goes_on = write_site();
+		if (sizes_ != nullptr)
+			sizes_->push_back(static_cast<std::uint32_t>(code_.size() - before));
 	}
 	if (goes_on) {
 		offset_ -= 4;
 		code_.branch(go_to(function.range.end));
 	}
+	write_calls();
 	for (const auto &region : function.regions)
 		write_second(function, region);
 	write_stubs();
+}
+
+/* Where the BL of the calls lead. */
+void Writer::write_calls()
+{
+	for (const auto &[stub, from, offset, target] : calls_) {
+		const auto before = code_.size();
+		code_.here(stub);
+		const auto next = std::uint64_t{offset} + 4;
+		const auto site = target == by_register ? std::nullopt : plan_.find(target);
+		if (!site || target / page_size == offset / page_size) {
+			materialize(30, next);
+			code_.branch(target == by_register ? exits_[indirect] :
+				site ? direct(*site) : leave_to(target));
+		} else {
+			static_assert(slot_pages == slot_bias + 8);
+			word(load_pair(30, t0, r31, slot_bias));
+			add_address(30, next);
+			test_page_in(t0, target);
+			code_.branch(direct(*site));
+		}
+		if (sizes_ != nullptr)
+			(*sizes_)[from] += static_cast<std::uint32_t>(code_.size() - before);
+	}
 }
 
 /* The second code of the instructions of a region. */
@@ -1069,6 +1243,7 @@ void Writer::write_exits()
 	leave(exit_step, why_step);
 	leave(exit_call, why_call);
 	leave(exit_branch_absolute, why_branch | absolute);
+	leave(exit_budget_absolute, why_budget | absolute);
 
 	code_.here(common);
 	word(load_x(t2, r31, slot_cpu));
@@ -1170,28 +1345,39 @@ void Writer::write_exits()
 	word(add(t1, t1, t0, 2));
 	word(jump_register(t1));
 
-	/* An indirect branch to T0, already charged. A target that was branched to before is in
-	 * the cache with all that its library needs. */
-	const auto cached = [&](unsigned target, Label unknown) {
-		word(load_x(t1, r31, slot_branches));
-		word(take_bits(t2, target, 2, branch_bits));
-		word(add(t1, t1, t2, 5));
-		word(load_pair(t2, host_base, t1, 0));
-		word(exclusive_or(t2, t2, target));
-		code_.branch_not_zero(t2, unknown);
-		word(load_pair(t0, t2, t1, 16));
-		word(store_pair(t0, t2, r31, slot_bias));
-		word(jump_register(host_base));
-	};
-	const auto unknown = code_.new_label(), unknown_link = code_.new_label();
-	const auto elsewhere = code_.new_label(), no_entry = code_.new_label();
-	code_.here(exits_[indirect]);
-	cached(t0, unknown);
-	code_.here(exits_[indirect_link]);
-	cached(30, unknown_link);
-	code_.here(unknown_link);
-	word(move(t0, 30));
+	write_jumps(false);
+	write_jumps(true);
+}
+
+/* A branch to T0, or with `link` to x30, which ends in the RET that the CPU foresees. A target
+ * that was branched to before is in the cache with all that its library needs. */
+void Writer::write_jumps(bool link)
+{
+	const auto target = link ? 30 : t0;
+	const auto jump = [&](unsigned to) { word(link ? return_to(to) : jump_register(to)); };
+	const auto unknown = code_.new_label(), elsewhere = code_.new_label();
+	const auto no_entry = code_.new_label(), no_budget = code_.new_label();
+	code_.here(exits_[link ? indirect_link : indirect]);
+	word(add_number(host_budget, host_budget, indirect_charge, true));
+	code_.branch_bit(host_budget, 63, true, no_budget);
+	word(load_x(t1, r31, slot_branches));
+	word(take_bits(t2, target, 2, branch_bits));
+	word(add(t1, t1, t2, 5));
+	word(load_pair(t2, host_base, t1, 0));
+	word(exclusive_or(t2, t2, target));
+	code_.branch_not_zero(t2, unknown);
+	word(load_pair(t0, t2, t1, 16));
+	word(store_pair(t0, t2, r31, slot_bias));
+	jump(host_base);
+
+	code_.here(no_budget);
+	if (link)
+		word(move(t0, 30));
+	code_.branch(exits_[exit_budget_absolute]);
+
 	code_.here(unknown);
+	if (link)
+		word(move(t0, 30));
 	word(load_x(t1, r31, slot_bias));
 	word(subtract(t1, t0, t1));
 	const auto pages = table_base_ / page_size;
@@ -1221,6 +1407,17 @@ void Writer::write_exits()
 	code_.branch_zero(t2, exits_[exit_branch_absolute], false);
 	word(store_x(t0, r31, slot_link));
 	find_entry(t1, t0, t2, no_entry);
+	/* From a row (write_rows()) on to the code itself: that is where the CPU expects a
+	 * return to lead. */
+	const auto is_code = code_.new_label();
+	word(load_w(t0, t2, 0));
+	word(shift_right(t1, t0, 26));
+	word(0xd2400000U | t1 << 5 | t1); /* EOR T1, T1, #1 */
+	word(0xd27e0000U | t1 << 5 | t1); /* EOR T1, T1, #4 */
+	code_.branch_not_zero(t1, is_code);
+	word(0x937e6400U | t0 << 5 | t0); /* SBFIZ T0, T0, #2, #26 */
+	word(add(t2, t2, t0));
+	code_.here(is_code);
 	word(load_x(t0, r31, slot_link));
 	word(load_x(t1, r31, slot_branches));
 	word(take_bits(host_base, t0, 2, branch_bits));
@@ -1228,7 +1425,7 @@ void Writer::write_exits()
 	word(store_pair(t0, t2, t1, 0));
 	word(load_pair(t0, host_base, r31, slot_bias));
 	word(store_pair(t0, host_base, t1, 16));
-	word(jump_register(t2));
+	jump(t2);
 	code_.here(no_entry);
 	word(load_x(t0, r31, slot_link));
 	code_.branch(exits_[exit_branch_absolute]);
@@ -1248,7 +1445,7 @@ void Writer::write_exits()
 	word(store_x(t0, r31, slot_bias));
 	word(load_x(t0, t1, cross_pages));
 	word(store_x(t0, r31, slot_pages));
-	word(jump_register(t2));
+	jump(t2);
 }
 
 /* What the second code probes through: T0 = the guest's address, T1 = where to go on, with
@@ -1295,6 +1492,165 @@ void Writer::write_probes()
 		if (total > 1)
 			word(add_number(t0, t0, total - 1, true));
 		code_.branch(again);
+	}
+}
+
+/* The last stage of a copy or fill, with T0 = where to go on and T1 = the instruction's place.
+ * It does up to 64 bytes of one page to one page, upwards. All is loaded before the first store,
+ * so the two may overlap. The program does what is longer, crosses a page or has no entry in
+ * the TLB. */
+void Writer::write_copies()
+{
+	for (const auto &[what, label] : copies_) {
+		const auto [form, to, count, from] = what;
+		const bool copies = form != Copy::set;
+		std::array<unsigned, 4> scratch{};
+		std::size_t found = 0;
+		for (unsigned host = 9; found < scratch.size(); ++host)
+			if (host != to && host != count && host != from && slot_of(host) == 0)
+				scratch.at(found++) = host;
+		const auto [source, target, c, value] = scratch;
+		const auto done = code_.new_label(), back = code_.new_label();
+		const auto give_up = code_.new_label(), by_program = code_.new_label();
+		const auto fails = code_.new_label();
+		const auto put_back = [&] {
+			word(load_pair(source, target, r31, 0));
+			word(load_pair(c, value, r31, 16));
+			word(add_number(r31, r31, 32));
+		};
+		/* pointer = the host address of the bytes at `address`. */
+		const auto locate = [&](unsigned pointer, unsigned address, int entry_at) {
+			word(take_bits(pointer, address, 0, 56));
+			word(and_low(t2, pointer, 12));
+			word(add(t2, t2, count));
+			word(add_number(t2, t2, 1, true));
+			word(shift_right(t2, t2, 12));
+			code_.branch_not_zero(t2, give_up);
+			word(take_bits(c, pointer, 12, 14));
+			word(add(c, host_tlb, c, 5));
+			word(load_pair(value, c, c, entry_at));
+			word(exclusive_or(value, value, pointer, 12));
+			code_.branch_not_zero(value, give_up);
+			word(add(pointer, c, pointer));
+		};
+		enum : unsigned { lower = 3, negative = 4 };
+		code_.here(label);
+		code_.branch_zero(count, back);
+		code_.branch_if(lower, by_program);
+		if (form == Copy::both_ways)
+			code_.branch_if(negative, by_program);
+		word(add_number(t2, count, 1, true));
+		word(shift_right(t2, t2, 6));
+		code_.branch_not_zero(t2, by_program);
+		word(add_number(r31, r31, 32, true));
+		word(store_pair(source, target, r31, 0));
+		word(store_pair(c, value, r31, 16));
+		if (copies)
+			locate(source, from, 0);
+		locate(target, to, 16);
+		if (!copies && from == r31) {
+			word(move_number(value, 0));
+		} else if (!copies) {
+			word(and_low(value, from, 8));
+			for (const auto amount : {8U, 16U, 32U})
+				word(either(value, value, value, amount));
+		}
+		word(add_number(c, count, 1, true));
+		/* The first and the last piece of a size: 1 or 2 bytes, 3 or 4, 5 to 8, 9 to
+		 * 16, 17 to 32 and 33 to 64. */
+		std::array<Label, 6> sizes{};
+		for (unsigned at = 5; at > 0; --at) {
+			sizes[at] = code_.new_label();
+			code_.branch_bit(c, at, true, sizes[at]);
+		}
+		for (unsigned size = 0; size < 4; ++size) {
+			if (size != 0)
+				code_.here(sizes[size]);
+			const auto last = -(1 << size);
+			word(add(t2, target, count));
+			if (copies) {
+				word(access(value, source, 0, size, true));
+				word(add(c, source, count));
+				word(access_near(c, c, last, size, true));
+			}
+			word(access(value, target, 0, size, false));
+			word(access_near(copies ? c : value, t2, last, size, false));
+			code_.branch(done);
+		}
+		code_.here(sizes[4]);
+		word(add(t2, target, count));
+		if (copies) {
+			word(add_number(r31, r31, 32, true));
+			word(pair_q(30, 31, r31, 0, false));
+			word(0x3dc00000U | source << 5 | 30); /* LDR Q30 */
+			word(add(c, source, count));
+			word(0x3cdf0000U | c << 5 | 31); /* LDUR Q31, [c, #-16] */
+			word(0x3d800000U | target << 5 | 30);
+			word(0x3c9f0000U | t2 << 5 | 31);
+			word(pair_q(30, 31, r31, 0, true));
+			word(add_number(r31, r31, 32));
+		} else {
+			word(store_pair(value, value, target, 0));
+			word(store_pair(value, value, t2, -16));
+		}
+		code_.branch(done);
+		code_.here(sizes[5]);
+		word(add(t2, target, count));
+		if (copies) {
+			word(add_number(r31, r31, 64, true));
+			word(pair_q(28, 29, r31, 0, false));
+			word(pair_q(30, 31, r31, 32, false));
+			word(pair_q(28, 29, source, 0, true));
+			word(add(c, source, count));
+			word(pair_q(30, 31, c, -32, true));
+			word(pair_q(28, 29, target, 0, false));
+			word(pair_q(30, 31, t2, -32, false));
+			word(pair_q(28, 29, r31, 0, true));
+			word(pair_q(30, 31, r31, 32, true));
+			word(add_number(r31, r31, 64));
+		} else {
+			word(store_pair(value, value, target, 0));
+			word(store_pair(value, value, target, 16));
+			word(store_pair(value, value, t2, -32));
+			word(store_pair(value, value, t2, -16));
+		}
+		code_.here(done);
+		word(add(to, to, count));
+		if (copies)
+			word(add(from, from, count));
+		word(move_number(count, 0));
+		put_back();
+		code_.here(back);
+		word(jump_register(t0));
+
+		code_.here(give_up);
+		put_back();
+		/* The program gets the registers and the flags and gives the registers back. It
+		 * answers 1 when all is done, else the engine has to run what is left. */
+		code_.here(by_program);
+		word(add_number(r31, r31, 32, true));
+		word(store_pair(to, count, r31, 0));
+		word(store_x(from, r31, 16));
+		save_state(code_);
+		word(store_x(9, r31, saved_size + 24));
+		word(load_x(0, r31, saved_size + 32 + slot_cpu));
+		word(move(1, host_tlb));
+		word(add_number(2, r31, saved_size));
+		word(move_number(3, static_cast<std::uint32_t>(form)));
+		word(load_x(9, r31, saved_size + 32 + slot_table));
+		word(load_x(9, 9, call_copy));
+		word(call_register(9));
+		word(move(t2, 0));
+		restore_state(code_);
+		word(load_pair(to, count, r31, 0));
+		if (from != r31)
+			word(load_x(from, r31, 16));
+		word(add_number(r31, r31, 32));
+		word(add_number(t2, t2, 1, true));
+		code_.branch_not_zero(t2, fails);
+		word(jump_register(t0));
+		code_.here(fails);
+		code_.branch(exits_[refill_failed]);
 	}
 }
 
@@ -1391,6 +1747,7 @@ Unit Writer::run()
 	for (const auto &function : plan_.functions())
 		write_function(function);
 	write_probes();
+	write_copies();
 	const auto table_start = code_.size();
 	code_.here(exits_[table]);
 	Unit unit;
@@ -1422,9 +1779,9 @@ Unit Writer::run()
 
 } // namespace
 
-Unit make_unit(const Input &input)
+Unit make_unit(const Input &input, std::vector<std::uint32_t> *sizes)
 {
-	return Writer{input}.run();
+	return Writer{input, sizes}.run();
 }
 
 std::vector<std::uint32_t> make_entrance()

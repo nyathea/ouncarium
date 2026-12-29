@@ -59,6 +59,8 @@ def kind(e: a64decode.Encoding) -> str:
         return "ordered"
     if cls in ("memop", "comswap") and feature == "FEAT_LSE":
         return "atomic"
+    if cls == "memcms" and feature == "FEAT_MOPS":
+        return "memory_copy"
     if cls in R.BASE_COPY_CLASSES:
         return cls if feature == "baseline" else "step"
     if cls == "dp_1src":

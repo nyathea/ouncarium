@@ -4,12 +4,26 @@ first. Such a file may have code for some pages of a library only (record_sparse
 notes the places that it translates, for the program to make such files itself
 (convert/, runtime/kernel/app_code.cpp). The converter does exclusive loads and stores in
 place, on the value, as the JIT does since 0011; before, each one left for the engine.
+A page of such a file without code is none of the engine's concern: it does not
+make the rest of the library invalid.
 
 diff --git a/darwin/cpu/arm64/aot/aot_entry_loop.hpp b/darwin/cpu/arm64/aot/aot_entry_loop.hpp
-index fbf63c492..96396f826 100644
+index fbf63c492..461ba2ce0 100644
 --- a/darwin/cpu/arm64/aot/aot_entry_loop.hpp
 +++ b/darwin/cpu/arm64/aot/aot_entry_loop.hpp
-@@ -176,10 +176,11 @@ public:
+@@ -114,8 +114,9 @@ static_assert(sizeof(EntryState) <= entry_state_allowance);
+  * entry in short_again, which tells whether it has become worth entering. */
+ inline constexpr std::uint64_t short_entry = 96;
+ /* ouncarium: the same for a lean blob, whose entries report less for the same
+- * work: they do not pay for up to 32 instructions in advance. */
+-inline constexpr std::uint64_t lean_short_entry = 40;
++ * work: only what loops pay and 24 for each branch to a register. An entry that
++ * does no more than return is short. */
++inline constexpr std::uint64_t lean_short_entry = 25;
+ /* A series ends after this many entries, whatever they retired. An entry
+  * that lands in a unit's interior and leaves before its first charge point
+  * retires nothing yet moves the PC, so the budget alone would not bound a
+@@ -176,10 +177,11 @@ public:
  		bool advanced = false;
  		const auto first = cpu.pc;
  		for (;;) {
@@ -25,7 +39,7 @@ index fbf63c492..96396f826 100644
  			 * charged as the engine charges it, which the sequence's
  			 * store-exclusive needs to come before the slice ends
  			 * (jit_reservation_life.hpp). The rewritten code ignores the top
-@@ -187,8 +188,7 @@ public:
+@@ -187,8 +189,7 @@ public:
  			 * SP 16-byte aligned, which the engine checks for every
  			 * SP-based access; a guest that has neither is the engine's
  			 * alone. */
@@ -36,7 +50,7 @@ index fbf63c492..96396f826 100644
  #if UML_AOT_DIAGNOSTICS
  				give_up = diag::EngineReason::exclusive_monitor;
 diff --git a/darwin/cpu/arm64/aot/aot_runtime.cpp b/darwin/cpu/arm64/aot/aot_runtime.cpp
-index bdfe95aff..2ff31f5bc 100644
+index bdfe95aff..374cb648d 100644
 --- a/darwin/cpu/arm64/aot/aot_runtime.cpp
 +++ b/darwin/cpu/arm64/aot/aot_runtime.cpp
 @@ -141,6 +141,8 @@ constexpr std::size_t record_table_base = 152;
@@ -196,7 +210,23 @@ index bdfe95aff..2ff31f5bc 100644
  	}
  	return occupied < slots;
  }
-@@ -2407,10 +2485,10 @@ Binder::Verdict Binder::verify_page(
+@@ -1522,8 +1600,14 @@ Target answer_lookup(const CrossTable *table, const CrossTable::Entry *found,
+ 				native_entry(library, (offset - library.table_base) / 4);
+ 			if (native != 0) {
+ 				UML_AOT_COUNT(cross_hits, 1);
+-				const void *const code =
++				const std::uint8_t *code =
+ 					uml_aot_blob + library.unit_offset + native;
++				/* ouncarium: from a row of branches (tools/aot/rewrite.py) on
++				 * to the code itself, where the host's CPU expects a return
++				 * to lead. */
++				if (const auto first = read_from<std::uint32_t>(code, 0);
++				    g_lean && first >> 26 == 5)
++					code += static_cast<std::int32_t>(first << 6) >> 4;
+ 				if (table->branches != nullptr)
+ 					table->branches[branch_slot(address)] =
+ 						{address, code, entry.bias, entry.pages};
+@@ -2407,10 +2491,10 @@ Binder::Verdict Binder::verify_page(
  			std::array<std::uint8_t, page_hash_size> hash;
  			CC_SHA256(page.data(), static_cast<CC_LONG>(page_size),
  				hash.data());
@@ -211,7 +241,7 @@ index bdfe95aff..2ff31f5bc 100644
  		},
  		[&]() noexcept { return mapping_sequence() != sequence_at_start; },
  		address, VerdictTable::where(instance.library,
-@@ -2591,20 +2669,36 @@ std::int32_t Binder::resolve(::uml::memory::StaticGuestMemory &memory,
+@@ -2591,20 +2675,36 @@ std::int32_t Binder::resolve(::uml::memory::StaticGuestMemory &memory,
  		return not_ready;
  	UML_AOT_COUNT(pages_hashed, 1);
  	const auto digest = page_digest(page.data());
@@ -259,7 +289,7 @@ index bdfe95aff..2ff31f5bc 100644
  	}
  	const auto library = dir.library(library_index);
  	const std::uint64_t bias =
-@@ -2625,6 +2719,9 @@ Hit Binder::find(::uml::memory::StaticGuestMemory &memory, void *context,
+@@ -2625,6 +2725,9 @@ Hit Binder::find(::uml::memory::StaticGuestMemory &memory, void *context,
  		return {};
  	const ouncarium::Now now{ouncarium::Doing::finding};
  	++ticks_;
@@ -269,7 +299,20 @@ index bdfe95aff..2ff31f5bc 100644
  	UML_AOT_COUNT(page_lookups, 1);
  #if UML_AOT_DIAGNOSTICS
  	if (code_changes != last_changes_) {
-@@ -2743,6 +2840,28 @@ Hit Binder::find(::uml::memory::StaticGuestMemory &memory, void *context,
+@@ -2693,6 +2796,12 @@ Hit Binder::find(::uml::memory::StaticGuestMemory &memory, void *context,
+ 		note_find(FindResult::no_entry, instance.library);
+ 		return {};
+ 	}
++	/* ouncarium: a page without converted code has no hash to match. That says
++	 * nothing against the rest of the library. */
++	if (record.sparse && part_of(record, page_index) == 0) {
++		note_find(FindResult::no_entry, instance.library);
++		return {};
++	}
+ 	if (instance.pages[page_index] == 0) {
+ 		if (ticks_ < slot.retry_at) {
+ 			note_find(slot.mutable_page ? FindResult::mutable_page :
+@@ -2743,6 +2852,28 @@ Hit Binder::find(::uml::memory::StaticGuestMemory &memory, void *context,
  	return found;
  }
  
@@ -298,7 +341,7 @@ index bdfe95aff..2ff31f5bc 100644
  Hit Binder::entry(std::uint32_t instance_index,
  	std::uint64_t pc) const noexcept
  {
-@@ -3161,6 +3280,39 @@ void restart_catching() noexcept
+@@ -3161,6 +3292,39 @@ void restart_catching() noexcept
  
  } // namespace
  

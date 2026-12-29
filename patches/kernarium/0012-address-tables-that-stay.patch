@@ -4,7 +4,7 @@ interpreter and the JIT had one each, and it was emptied at each change of progr
 And counts of what the engine does, for the log.
 
 diff --git a/darwin/cpu/arm64/gadgets/executor.cpp b/darwin/cpu/arm64/gadgets/executor.cpp
-index 8d1951b..31d4880 100644
+index 8d1951b29..31d488016 100644
 --- a/darwin/cpu/arm64/gadgets/executor.cpp
 +++ b/darwin/cpu/arm64/gadgets/executor.cpp
 @@ -3107,7 +3107,9 @@ GadgetExecutor::GadgetExecutor(arm64::gadgets::BuildOptions build_options)
@@ -340,7 +340,7 @@ index 8d1951b..31d4880 100644
  
  std::uint32_t GadgetExecutor::floating_point_syndrome() const noexcept
 diff --git a/darwin/cpu/arm64/gadgets/executor.hpp b/darwin/cpu/arm64/gadgets/executor.hpp
-index 7633d8c..0e39990 100644
+index 7633d8cc7..0e3999023 100644
 --- a/darwin/cpu/arm64/gadgets/executor.hpp
 +++ b/darwin/cpu/arm64/gadgets/executor.hpp
 @@ -72,6 +72,8 @@ public:
@@ -379,7 +379,7 @@ index 7633d8c..0e39990 100644
  	void *execution_context_{};
  	unsigned long execution_generation_{};
 diff --git a/darwin/cpu/arm64/jit/jit_executor.hpp b/darwin/cpu/arm64/jit/jit_executor.hpp
-index ecf5372..e54af39 100644
+index ecf537299..e54af398c 100644
 --- a/darwin/cpu/arm64/jit/jit_executor.hpp
 +++ b/darwin/cpu/arm64/jit/jit_executor.hpp
 @@ -266,6 +266,8 @@ public:
@@ -392,7 +392,7 @@ index ecf5372..e54af39 100644
  	/* While set, every run_block retires at most one guest instruction. */
  	void set_single_step(bool enabled) noexcept;
 diff --git a/darwin/cpu/arm64/jit/jit_executor_a32.cpp b/darwin/cpu/arm64/jit/jit_executor_a32.cpp
-index c224409..43b22c0 100644
+index c224409e5..43b22c075 100644
 --- a/darwin/cpu/arm64/jit/jit_executor_a32.cpp
 +++ b/darwin/cpu/arm64/jit/jit_executor_a32.cpp
 @@ -123,7 +123,7 @@ JitExecutor::Implementation::translate_a32_single(
@@ -457,7 +457,7 @@ index c224409..43b22c0 100644
      measurement_.a32_retired += executed;
      measurement_.a32_held_dispatches += tracked_stores;
 diff --git a/darwin/cpu/arm64/jit/jit_executor_execution.cpp b/darwin/cpu/arm64/jit/jit_executor_execution.cpp
-index af95384..5aa304f 100644
+index af953846b..5aa304f66 100644
 --- a/darwin/cpu/arm64/jit/jit_executor_execution.cpp
 +++ b/darwin/cpu/arm64/jit/jit_executor_execution.cpp
 @@ -56,7 +56,7 @@ template <bool Aot>
@@ -537,7 +537,7 @@ index af95384..5aa304f 100644
  #endif
    }
 diff --git a/darwin/cpu/arm64/jit/jit_executor_internal.hpp b/darwin/cpu/arm64/jit/jit_executor_internal.hpp
-index 3ca1a3c..84bc637 100644
+index 3ca1a3c06..84bc637b3 100644
 --- a/darwin/cpu/arm64/jit/jit_executor_internal.hpp
 +++ b/darwin/cpu/arm64/jit/jit_executor_internal.hpp
 @@ -77,6 +77,7 @@ public:
@@ -572,7 +572,7 @@ index 3ca1a3c..84bc637 100644
    unsigned long execution_generation_{};
    /* The execution context's code-change sequence, which every run
 diff --git a/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp b/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp
-index 8cd2597..ae46101 100644
+index 8cd2597b4..ae4610179 100644
 --- a/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp
 +++ b/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp
 @@ -85,7 +85,6 @@ JitExecutor::Implementation::Implementation(
@@ -650,7 +650,7 @@ index 8cd2597..ae46101 100644
    if (implementation_ != nullptr)
      implementation_->set_new_code(mode);
 diff --git a/darwin/cpu/arm64/jit/jit_executor_linking.cpp b/darwin/cpu/arm64/jit/jit_executor_linking.cpp
-index 8be17da..a375c06 100644
+index 8be17dae1..a375c06f3 100644
 --- a/darwin/cpu/arm64/jit/jit_executor_linking.cpp
 +++ b/darwin/cpu/arm64/jit/jit_executor_linking.cpp
 @@ -8,16 +8,18 @@
@@ -689,7 +689,7 @@ index 8be17da..a375c06 100644
  JitExecutor::Implementation::resolve_block_link(void *context, std::uint64_t pc) {
    return static_cast<Implementation *>(context)->link_for(pc);
 diff --git a/darwin/cpu/arm64/jit/jit_executor_v2.cpp b/darwin/cpu/arm64/jit/jit_executor_v2.cpp
-index 6680c0d..5c18cd2 100644
+index 6680c0d05..5c18cd2b9 100644
 --- a/darwin/cpu/arm64/jit/jit_executor_v2.cpp
 +++ b/darwin/cpu/arm64/jit/jit_executor_v2.cpp
 @@ -401,6 +401,7 @@ void JitExecutor::Implementation::v2_prepare_dispatch(

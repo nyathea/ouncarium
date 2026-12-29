@@ -40,8 +40,9 @@ struct Unit final {
 	std::uint32_t steps{};
 };
 
-/* Throws std::exception where the library asks for more than the format has. */
-[[nodiscard]] Unit make_unit(const Input &input);
+/* Throws std::exception where the library asks for more than the format has. `sizes` gets how
+ * many words each instruction became, without its second code. */
+[[nodiscard]] Unit make_unit(const Input &input, std::vector<std::uint32_t> *sizes = nullptr);
 
 /* The code by which the program enters a blob. */
 [[nodiscard]] std::vector<std::uint32_t> make_entrance();

@@ -1,9 +1,40 @@
 Exclusive loads and stores on the value, as the interpreter does them: the load keeps
 the address and what it read, and the store is one compare-and-swap. Before, each pair
-that the JIT could not put into one unit stopped all other CPUs.
+that the JIT could not put into one unit stopped all other CPUs. The swap is always an
+acquire: a lock that was taken and given back in between has its old value again, which a
+store-exclusive would notice and this does not.
 
+diff --git a/darwin/cpu/arm64/gadgets/engine/system_atomic.inc b/darwin/cpu/arm64/gadgets/engine/system_atomic.inc
+index 24ea92648..bf7f34ad3 100644
+--- a/darwin/cpu/arm64/gadgets/engine/system_atomic.inc
++++ b/darwin/cpu/arm64/gadgets/engine/system_atomic.inc
+@@ -1646,8 +1646,11 @@ exclusive_pair_store_sizes release, stlxp, stlxp
+ 	exclusive_store_complete EXCL(store_complete_)\order\()_x, EXCL(store_lost_)\order\()_x, \double_cas, x, uml_arm64_gadget_memory_fault_indexed
+ .endm
+ 
+-exclusive_store_completes relaxed, casb, cash, cas, cas
+-exclusive_store_completes release, caslb, caslh, casl, casl
++/* ouncarium: with acquire for STXR too. The value may have changed and come back
++ * since the load, as that of a lock does, so what was read since then is not to be
++ * from before this. */
++exclusive_store_completes relaxed, casab, casah, casa, casa
++exclusive_store_completes release, casalb, casalh, casal, casal
+ 
+ .purgem exclusive_store_completes
+ 
+@@ -1656,8 +1659,8 @@ exclusive_store_completes release, caslb, caslh, casl, casl
+ 	exclusive_pair_store_complete EXCL(pair_store_complete_)\order\()_x, EXCL(pair_store_lost_)\order\()_x, \double_cas, x, uml_arm64_gadget_memory_fault_indexed
+ .endm
+ 
+-exclusive_pair_store_completes relaxed, casp, casp
+-exclusive_pair_store_completes release, caspl, caspl
++exclusive_pair_store_completes relaxed, caspa, caspa
++exclusive_pair_store_completes release, caspal, caspal
+ 
+ .purgem exclusive_pair_store_completes
+ 
 diff --git a/darwin/cpu/arm64/jit/jit_semantic_atomic.cpp b/darwin/cpu/arm64/jit/jit_semantic_atomic.cpp
-index cc2e509..e04b322 100644
+index cc2e509e6..e04b3227a 100644
 --- a/darwin/cpu/arm64/jit/jit_semantic_atomic.cpp
 +++ b/darwin/cpu/arm64/jit/jit_semantic_atomic.cpp
 @@ -235,7 +235,7 @@ RunResult load_store_compare_swap(CpuState &cpu,
@@ -34,7 +65,7 @@ index cc2e509..e04b322 100644
  	std::uintptr_t key = 0;
  	if (!atomic_rmw_value(memory, address, size, operation, operand, acquire,
 diff --git a/darwin/cpu/arm64/jit/jit_semantic_memory.cpp b/darwin/cpu/arm64/jit/jit_semantic_memory.cpp
-index b45c459..8364e5b 100644
+index b45c459c0..8364e5b9a 100644
 --- a/darwin/cpu/arm64/jit/jit_semantic_memory.cpp
 +++ b/darwin/cpu/arm64/jit/jit_semantic_memory.cpp
 @@ -298,6 +298,12 @@ uml_arm64_jit_execute_exclusive(CpuState *cpu, Tlb *tlb,
@@ -51,7 +82,7 @@ index b45c459..8364e5b 100644
        establishes_reservation || cpu->exclusive_size != 0U;
    const auto execute = [&]() noexcept {
 diff --git a/darwin/cpu/arm64/jit/jit_semantic_reservation.cpp b/darwin/cpu/arm64/jit/jit_semantic_reservation.cpp
-index c135080..f877513 100644
+index c13508079..f877513de 100644
 --- a/darwin/cpu/arm64/jit/jit_semantic_reservation.cpp
 +++ b/darwin/cpu/arm64/jit/jit_semantic_reservation.cpp
 @@ -305,6 +305,101 @@ template<typename Result>
@@ -157,7 +188,7 @@ index c135080..f877513 100644
  	GuestMemory &memory, std::uint64_t address, std::size_t size,
  	const MonitoredValue &monitored, std::uint64_t value,
 diff --git a/darwin/cpu/arm64/jit/jit_semantic_reservation.hpp b/darwin/cpu/arm64/jit/jit_semantic_reservation.hpp
-index d7a49a4..23733a9 100644
+index d7a49a4f1..23733a9d9 100644
 --- a/darwin/cpu/arm64/jit/jit_semantic_reservation.hpp
 +++ b/darwin/cpu/arm64/jit/jit_semantic_reservation.hpp
 @@ -1,7 +1,9 @@
@@ -216,7 +247,7 @@ index d7a49a4..23733a9 100644
  	stored,
  	reservation_mismatch,
 diff --git a/darwin/cpu/arm64/jit/v2/v2_compiler.cpp b/darwin/cpu/arm64/jit/v2/v2_compiler.cpp
-index a33441d..7a3d518 100644
+index a33441dfe..7a3d518ac 100644
 --- a/darwin/cpu/arm64/jit/v2/v2_compiler.cpp
 +++ b/darwin/cpu/arm64/jit/v2/v2_compiler.cpp
 @@ -315,7 +315,7 @@ using ::uml::cpu::HostCapabilities;
@@ -270,7 +301,7 @@ index a33441d..7a3d518 100644
              ended = true;
              break;
 diff --git a/darwin/cpu/arm64/jit/v2/v2_exclusive.cpp b/darwin/cpu/arm64/jit/v2/v2_exclusive.cpp
-index 159e4a8..a944938 100644
+index 159e4a8a1..fa754f138 100644
 --- a/darwin/cpu/arm64/jit/v2/v2_exclusive.cpp
 +++ b/darwin/cpu/arm64/jit/v2/v2_exclusive.cpp
 @@ -28,6 +28,8 @@ constexpr unsigned registers_offset = offsetof(CpuState, registers);
@@ -282,7 +313,7 @@ index 159e4a8..a944938 100644
  constexpr unsigned reservation_cleared = reservation_cleared_offset;
  static_assert(registers_offset % 8U == 0U && registers_offset + 31U * 8U < 32760U);
  static_assert(nzcv_offset % 4U == 0U && nzcv_offset < 4U * 4096U);
-@@ -41,6 +43,26 @@ constexpr std::uint32_t clrex = 0xd503'3f5fU;
+@@ -41,6 +43,29 @@ constexpr std::uint32_t clrex = 0xd503'3f5fU;
  {
  	return 0xd51b'4200U | rt;
  }
@@ -297,19 +328,22 @@ index 159e4a8..a944938 100644
 +{
 +	return 0xd240'0000U | (rn << 5U) | rd;
 +}
-+/* CAS or CASL of 1 << `size` bytes: x[rs] is compared and receives what was
-+ * there, x[rt] is stored at [x[rn]]. */
++/* CASA or CASAL of 1 << `size` bytes: x[rs] is compared and receives what was
++ * there, x[rt] is stored at [x[rn]]. A lock that another CPU took and gave back
++ * since the load-exclusive has its old value again, and a store-exclusive would
++ * see that. This does not, so what the lock guards must not have been read before
++ * it: hence the acquire, even for STXR. */
 +[[nodiscard]] constexpr std::uint32_t compare_swap(unsigned size, bool release,
 +						   unsigned rs, unsigned rn,
 +						   unsigned rt) noexcept
 +{
-+	return (size << 30U) | 0x08a0'7c00U | (rs << 16U) |
++	return (size << 30U) | 0x08e0'7c00U | (rs << 16U) |
 +	       (release ? 1U << 15U : 0U) | (rn << 5U) | rt;
 +}
  /* STRB wzr, [x[rn], #offset]. */
  [[nodiscard]] constexpr std::uint32_t store_byte_zero(unsigned rn,
  						      unsigned offset) noexcept
-@@ -191,6 +213,140 @@ void lower_deferred_exclusive(UnitBuilder &unit, std::uint32_t word,
+@@ -191,6 +216,140 @@ void lower_deferred_exclusive(UnitBuilder &unit, std::uint32_t word,
  	unit.add_site(static_cast<std::uint16_t>(leave), no_word, site);
  }
  
@@ -450,7 +484,7 @@ index 159e4a8..a944938 100644
  std::optional<ExclusiveRun> decode_exclusive_run(
  	std::span<const std::uint32_t> words, bool tracked) noexcept
  {
-@@ -291,6 +447,11 @@ std::optional<ExclusiveRun> decode_exclusive_run(
+@@ -291,6 +450,11 @@ std::optional<ExclusiveRun> decode_exclusive_run(
  			if (target >= 0 &&
  			    target <= static_cast<std::int64_t>(store_index))
  				return std::nullopt;
@@ -463,7 +497,7 @@ index 159e4a8..a944938 100644
  		}
  		if (operands.reads_rd)
 diff --git a/darwin/cpu/arm64/jit/v2/v2_exclusive.hpp b/darwin/cpu/arm64/jit/v2/v2_exclusive.hpp
-index 66f10f7..a90513f 100644
+index 66f10f7a6..a90513fd6 100644
 --- a/darwin/cpu/arm64/jit/v2/v2_exclusive.hpp
 +++ b/darwin/cpu/arm64/jit/v2/v2_exclusive.hpp
 @@ -78,6 +78,23 @@ struct ExclusiveRun final {
@@ -491,7 +525,7 @@ index 66f10f7..a90513f 100644
   * LDXP, LDAXP): it is the first word of a unit, where decode_exclusive_run()
   * finds the run, and never one that follows other words. */
 diff --git a/darwin/cpu/arm64/jit/v2/v2_plan.hpp b/darwin/cpu/arm64/jit/v2/v2_plan.hpp
-index 9f63344..4a83784 100644
+index 9f6334419..4a8378461 100644
 --- a/darwin/cpu/arm64/jit/v2/v2_plan.hpp
 +++ b/darwin/cpu/arm64/jit/v2/v2_plan.hpp
 @@ -67,9 +67,11 @@ enum class Kind : std::uint8_t {
@@ -509,7 +543,7 @@ index 9f63344..4a83784 100644
  	unlowered,
  };
 diff --git a/darwin/cpu/arm64/jit/v2/v2_system.cpp b/darwin/cpu/arm64/jit/v2/v2_system.cpp
-index 9a1404f..b172f69 100644
+index 9a1404f70..b172f69a5 100644
 --- a/darwin/cpu/arm64/jit/v2/v2_system.cpp
 +++ b/darwin/cpu/arm64/jit/v2/v2_system.cpp
 @@ -34,22 +34,10 @@ constexpr unsigned daif_offset = offsetof(CpuState, pstate_daif);
@@ -572,7 +606,7 @@ index 9a1404f..b172f69 100644
  	case Kind::tpidr2_read:
  		if (rt != host_zero) {
 diff --git a/darwin/cpu/arm64/jit/v2/v2_system.hpp b/darwin/cpu/arm64/jit/v2/v2_system.hpp
-index 022e412..e9f360b 100644
+index 022e41207..e9f360b99 100644
 --- a/darwin/cpu/arm64/jit/v2/v2_system.hpp
 +++ b/darwin/cpu/arm64/jit/v2/v2_system.hpp
 @@ -93,12 +93,12 @@ struct SystemForm final {

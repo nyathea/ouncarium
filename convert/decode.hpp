@@ -46,6 +46,8 @@ enum class Kind : std::uint8_t {
 	literal,
 	log_imm,
 	log_shift,
+	/* CPY, CPYF and SET, by which memcpy() and memset() do their work. */
+	memory_copy,
 	movewide,
 	ordered,
 	pair,
@@ -69,6 +71,12 @@ enum class Kind : std::uint8_t {
 };
 
 [[nodiscard]] Kind decode(std::uint32_t word) noexcept;
+
+/* The forms of memory_copy: the first copies upwards only, the last one also writes tags. */
+enum class Copy : std::uint8_t { up, both_ways, set, other };
+[[nodiscard]] Copy copy_of(std::uint32_t word) noexcept;
+/* Each comes as three instructions in a row: 0 to 2. */
+[[nodiscard]] unsigned copy_stage(std::uint32_t word) noexcept;
 
 /* The bytes that a load or store of vector structures moves, 0 for a reserved one. */
 [[nodiscard]] unsigned structure_bytes(Kind kind, std::uint32_t word) noexcept;
