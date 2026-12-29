@@ -210,10 +210,11 @@ public:
 		if (door.devices_ever == 0 && contexts_.empty())
 			return {};
 		const auto memory = figures();
-		char text[200];
+		char text[240];
 		(void)std::snprintf(text, sizeof(text),
-			"Vulkan: %u devices (%u ever), %llu MiB for them, %zu MiB of messages, %llu shared "
-			"pictures, %llu refusals", door.devices, door.devices_ever,
+			"Vulkan: %u devices (%u ever), one for the windows of %u programs, %llu MiB for "
+			"them, %zu MiB of messages, %llu shared pictures, %llu refusals", door.devices,
+			door.devices_ever, door.windows,
 			static_cast<unsigned long long>(door.memory >> 20), memory.bytes >> 20,
 			static_cast<unsigned long long>(door.shared_images),
 			static_cast<unsigned long long>(door.refused));
@@ -276,6 +277,10 @@ int virgl_resource_export_fd(void *, int *descriptor)
 	*descriptor = -1;
 	return -1;
 }
+
+#ifndef __SWITCH__
+void venus_thread_waits(void) {}
+#endif
 
 void *virgl_host_shm_alloc(std::uint64_t, std::uint64_t) { return nullptr; }
 void virgl_host_shm_free(void *) {}

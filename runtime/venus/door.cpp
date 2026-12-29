@@ -18,6 +18,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <span>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -31,6 +32,14 @@ constexpr std::uint64_t linear = 0;
 constexpr auto dma_buf = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
 
 PFN_vkGetInstanceProcAddr driver;
+
+/* Android draws the windows of its programs with Vulkan, each program with an instance and a
+ * device of its own. The driver takes 32 MiB for a device, some milliseconds to make one, and has
+ * not many. So all programs whose windows Android draws have one together: their windows were
+ * drawn by one device before too, Zink's. A program that uses Vulkan itself has its own. */
+constexpr std::string_view windows = "android framework";
+
+struct Device;
 
 struct Instance final {
 	VkInstance handle{};
@@ -49,6 +58,10 @@ struct Instance final {
 	/* It goes after the last of its devices, which can be later than the program that had both:
 	 * the driver looks into it while it ends a device. */
 	std::atomic<unsigned> users{1};
+	/* For the windows of all programs: how many have it, and their device. */
+	bool for_windows{};
+	unsigned programs{1};
+	Device *device{};
 };
 
 struct Device final {
@@ -58,13 +71,28 @@ struct Device final {
 	FUNCTION(FreeMemory);
 	FUNCTION(MapMemory);
 	FUNCTION(CreateImage);
+	FUNCTION(DestroyImage);
 	FUNCTION(CreateBuffer);
 	FUNCTION(CreateSemaphore);
 	FUNCTION(CreateFence);
 	FUNCTION(GetDeviceImageMemoryRequirements);
 	FUNCTION(GetDeviceBufferMemoryRequirements);
 	FUNCTION(GetImageSubresourceLayout);
+	FUNCTION(GetDeviceQueue);
+	FUNCTION(GetDeviceQueue2);
+	FUNCTION(QueueSubmit);
+	FUNCTION(QueueSubmit2);
+	FUNCTION(QueueBindSparse);
+	FUNCTION(QueueWaitIdle);
+	FUNCTION(DeviceWaitIdle);
+	FUNCTION(DestroyFence);
+	FUNCTION(WaitForFences);
 #undef FUNCTION
+	/* How many programs have it, and what the first asked for. */
+	unsigned programs{1};
+	std::vector<std::string> wanted;
+	/* A queue takes work from one thread at a time. */
+	std::mutex queue_mutex;
 	Instance *instance{};
 	VkPhysicalDeviceMemoryProperties types{};
 	/* The device itself goes when the last memory of its is gone. */
@@ -76,9 +104,13 @@ struct State final {
 	std::unordered_map<VkInstance, std::unique_ptr<Instance>> instances;
 	std::unordered_map<VkPhysicalDevice, Instance *> physical;
 	std::unordered_map<VkDevice, Device *> devices;
+	std::unordered_map<VkQueue, Device *> queues;
 	/* Everything that a guest's program may name by its VkDeviceMemory. */
 	std::unordered_map<VkDeviceMemory, Block *> memory;
 	DoorFigures figures;
+	/* While the instance or the device for the windows is made. Before the other one. */
+	std::mutex windows_mutex;
+	Instance *for_windows{};
 };
 
 State &state()
@@ -132,6 +164,25 @@ const Struct *find(const void *chain, VkStructureType type)
 		if (entry->sType == type)
 			return reinterpret_cast<const Struct *>(entry);
 	return nullptr;
+}
+
+/* A picture of a film has an area for each. */
+std::uint32_t areas_of(VkFormat format) noexcept
+{
+	switch (format) {
+	case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
+		return 2;
+	case VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM:
+		return 3;
+	default:
+		return 1;
+	}
+}
+
+/* How the driver orders what the guest calls linear. The CPU writes the films. */
+VkImageTiling real_tiling(VkFormat format) noexcept
+{
+	return areas_of(format) > 1 ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
 }
 
 /* The receiver has decoded these structures from the guest's stream for this one call, so
@@ -256,13 +307,13 @@ VKAPI_ATTR void VKAPI_CALL describe_format(
 	/* The driver leaves alone what it does not know. */
 	instance.GetPhysicalDeviceFormatProperties2(physical, format, properties);
 	const VkFormatFeatureFlags features = properties->formatProperties.optimalTilingFeatures;
-	const std::uint32_t entries = features != 0 ? 1 : 0;
+	const std::uint32_t entries = features != 0 ? 1 : 0, areas = areas_of(format);
 	if (auto *const list = const_cast<VkDrmFormatModifierPropertiesListEXT *>(
 			find<VkDrmFormatModifierPropertiesListEXT>(properties->pNext,
 				VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT))) {
 		if (list->pDrmFormatModifierProperties != nullptr &&
 		    list->drmFormatModifierCount != 0 && entries != 0)
-			list->pDrmFormatModifierProperties[0] = {linear, 1, features};
+			list->pDrmFormatModifierProperties[0] = {linear, areas, features};
 		list->drmFormatModifierCount = entries;
 	}
 	if (auto *const list = const_cast<VkDrmFormatModifierPropertiesList2EXT *>(
@@ -272,7 +323,7 @@ VKAPI_ATTR void VKAPI_CALL describe_format(
 			properties->pNext, VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
 		if (list->pDrmFormatModifierProperties != nullptr &&
 		    list->drmFormatModifierCount != 0 && entries != 0)
-			list->pDrmFormatModifierProperties[0] = {linear, 1,
+			list->pDrmFormatModifierProperties[0] = {linear, areas,
 				more != nullptr ? more->optimalTilingFeatures : features};
 		list->drmFormatModifierCount = entries;
 	}
@@ -292,7 +343,7 @@ VKAPI_ATTR VkResult VKAPI_CALL describe_image_format(VkPhysicalDevice physical,
 			info->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
 		if (modifier != nullptr && modifier->drmFormatModifier != linear)
 			return VK_ERROR_FORMAT_NOT_SUPPORTED;
-		changed->tiling = VK_IMAGE_TILING_OPTIMAL;
+		changed->tiling = real_tiling(info->format);
 	}
 	unlink(info, {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT});
@@ -343,10 +394,45 @@ VKAPI_ATTR VkResult VKAPI_CALL list_groups(
 	return result;
 }
 
+/* What a program wants of a device, to compare. */
+std::vector<std::string> describe_wish(const VkDeviceCreateInfo &info)
+{
+	std::vector<std::string> wish;
+	for (std::uint32_t i = 0; i < info.queueCreateInfoCount; ++i) {
+		const auto &queue = info.pQueueCreateInfos[i];
+		wish.push_back("queues " + std::to_string(queue.queueFamilyIndex) + ' ' +
+			std::to_string(queue.queueCount) + ' ' + std::to_string(queue.flags));
+	}
+	const auto *features = info.pEnabledFeatures;
+	for (auto *entry = static_cast<const VkBaseInStructure *>(info.pNext); entry != nullptr;
+	     entry = entry->pNext) {
+		wish.push_back("structure " + std::to_string(entry->sType));
+		if (entry->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
+			features = &reinterpret_cast<const VkPhysicalDeviceFeatures2 *>(entry)->features;
+	}
+	if (features != nullptr)
+		wish.emplace_back(reinterpret_cast<const char *>(features), sizeof(*features));
+	for (std::uint32_t i = 0; i < info.enabledExtensionCount; ++i)
+		wish.emplace_back(info.ppEnabledExtensionNames[i]);
+	return wish;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical,
 	const VkDeviceCreateInfo *wanted, const VkAllocationCallbacks *, VkDevice *made)
 {
 	Instance &instance = *instance_of(physical);
+	auto wish = describe_wish(*wanted);
+	std::unique_lock windows_lock{state().windows_mutex, std::defer_lock};
+	if (instance.for_windows) {
+		windows_lock.lock();
+		std::unique_lock lock{state().mutex};
+		if (instance.device != nullptr && instance.device->wanted == wish) {
+			++instance.device->programs;
+			++state().figures.windows;
+			*made = instance.device->handle;
+			return VK_SUCCESS;
+		}
+	}
 	VkDeviceCreateInfo info = *wanted;
 	std::vector<const char *> names;
 	for (std::uint32_t i = 0; i < info.enabledExtensionCount; ++i)
@@ -365,6 +451,7 @@ VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical,
 	}
 	auto *const device = new Device;
 	device->handle = *made;
+	device->wanted = std::move(wish);
 	device->instance = &instance;
 	instance.users.fetch_add(1, std::memory_order_relaxed);
 #define LOOK_UP(name) \
@@ -374,16 +461,31 @@ VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical,
 	LOOK_UP(FreeMemory);
 	LOOK_UP(MapMemory);
 	LOOK_UP(CreateImage);
+	LOOK_UP(DestroyImage);
 	LOOK_UP(CreateBuffer);
 	LOOK_UP(CreateSemaphore);
 	LOOK_UP(CreateFence);
 	LOOK_UP(GetDeviceImageMemoryRequirements);
 	LOOK_UP(GetDeviceBufferMemoryRequirements);
 	LOOK_UP(GetImageSubresourceLayout);
+	LOOK_UP(GetDeviceQueue);
+	LOOK_UP(GetDeviceQueue2);
+	LOOK_UP(QueueSubmit);
+	LOOK_UP(QueueSubmit2);
+	LOOK_UP(QueueBindSparse);
+	LOOK_UP(QueueWaitIdle);
+	LOOK_UP(DeviceWaitIdle);
+	LOOK_UP(DestroyFence);
+	LOOK_UP(WaitForFences);
 #undef LOOK_UP
 	instance.GetPhysicalDeviceMemoryProperties(physical, &device->types);
 	std::unique_lock lock{state().mutex};
 	state().devices[*made] = device;
+	if (instance.for_windows) {
+		++state().figures.windows;
+		if (instance.device == nullptr)
+			instance.device = device;
+	}
 	++state().figures.devices;
 	++state().figures.devices_ever;
 	return result;
@@ -398,6 +500,14 @@ VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice handle, const VkAllocationCal
 		std::unique_lock lock{state().mutex};
 		const auto entry = state().devices.find(handle);
 		device = entry->second;
+		if (device->instance->for_windows)
+			--state().figures.windows;
+		if (--device->programs != 0)
+			return;
+		if (device->instance->device == device)
+			device->instance->device = nullptr;
+		std::erase_if(state().queues,
+			[&](const auto &known) { return known.second == device; });
 		state().devices.erase(entry);
 		--state().figures.devices;
 	}
@@ -410,14 +520,114 @@ VKAPI_ATTR void VKAPI_CALL destroy_instance(VkInstance handle, const VkAllocatio
 	{
 		std::unique_lock lock{state().mutex};
 		const auto entry = state().instances.find(handle);
-		if (entry == state().instances.end())
+		if (entry == state().instances.end() || --entry->second->programs != 0)
 			return;
+		if (state().for_windows == entry->second.get())
+			state().for_windows = nullptr;
 		gone = std::move(entry->second);
 		state().instances.erase(entry);
 		std::erase_if(state().physical,
 			[&](const auto &known) { return known.second == gone.get(); });
 	}
 	leave(gone.release());
+}
+
+/* --- the queues ----------------------------------------------------------------------------- */
+
+void know(VkQueue queue, Device &device)
+{
+	std::unique_lock lock{state().mutex};
+	state().queues[queue] = &device;
+}
+
+Device &device_of(VkQueue queue)
+{
+	std::shared_lock lock{state().mutex};
+	return *state().queues.find(queue)->second;
+}
+
+VKAPI_ATTR void VKAPI_CALL find_queue(
+	VkDevice handle, std::uint32_t family, std::uint32_t index, VkQueue *queue)
+{
+	Device &device = device_of(handle);
+	device.GetDeviceQueue(handle, family, index, queue);
+	know(*queue, device);
+}
+
+VKAPI_ATTR void VKAPI_CALL find_queue2(
+	VkDevice handle, const VkDeviceQueueInfo2 *info, VkQueue *queue)
+{
+	Device &device = device_of(handle);
+	device.GetDeviceQueue2(handle, info, queue);
+	know(*queue, device);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL submit(
+	VkQueue queue, std::uint32_t count, const VkSubmitInfo *work, VkFence fence)
+{
+	Device &device = device_of(queue);
+	const std::lock_guard lock{device.queue_mutex};
+	return device.QueueSubmit(queue, count, work, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL submit2(
+	VkQueue queue, std::uint32_t count, const VkSubmitInfo2 *work, VkFence fence)
+{
+	Device &device = device_of(queue);
+	const std::lock_guard lock{device.queue_mutex};
+	return device.QueueSubmit2(queue, count, work, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL bind_sparse(
+	VkQueue queue, std::uint32_t count, const VkBindSparseInfo *work, VkFence fence)
+{
+	Device &device = device_of(queue);
+	const std::lock_guard lock{device.queue_mutex};
+	return device.QueueBindSparse(queue, count, work, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL wait_for_queue(VkQueue queue)
+{
+	Device &device = device_of(queue);
+	const std::lock_guard lock{device.queue_mutex};
+	return device.QueueWaitIdle(queue);
+}
+
+/* For what one program did. Others may go on meanwhile. */
+VKAPI_ATTR VkResult VKAPI_CALL wait_for_device(VkDevice handle)
+{
+	Device &device = device_of(handle);
+	std::vector<VkQueue> queues;
+	{
+		std::shared_lock lock{state().mutex};
+		if (device.programs > 1)
+			for (const auto &[queue, owner] : state().queues)
+				if (owner == &device)
+					queues.push_back(queue);
+	}
+	if (queues.empty()) {
+		const std::lock_guard lock{device.queue_mutex};
+		return device.DeviceWaitIdle(handle);
+	}
+	constexpr VkFenceCreateInfo info{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+	VkResult result = VK_SUCCESS;
+	for (const VkQueue queue : queues) {
+		VkFence done{};
+		if (const VkResult made = device.CreateFence(handle, &info, nullptr, &done);
+		    made != VK_SUCCESS)
+			return made;
+		VkResult waited{};
+		{
+			const std::lock_guard lock{device.queue_mutex};
+			waited = device.QueueSubmit(queue, 0, nullptr, done);
+		}
+		if (waited == VK_SUCCESS)
+			waited = device.WaitForFences(handle, 1, &done, VK_TRUE, ~std::uint64_t{});
+		device.DestroyFence(handle, done, nullptr);
+		if (waited != VK_SUCCESS)
+			result = waited;
+	}
+	return result;
 }
 
 /* In MiB. Takes it for a moment, so only for a line in the log. */
@@ -605,7 +815,7 @@ bool make_ordinary(const VkImageCreateInfo *info)
 	auto *const changed = const_cast<VkImageCreateInfo *>(info);
 	const bool shared = info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
 	if (shared)
-		changed->tiling = VK_IMAGE_TILING_OPTIMAL;
+		changed->tiling = real_tiling(info->format);
 	unlink(info, {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
 		VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
 		VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT});
@@ -649,6 +859,7 @@ VKAPI_ATTR void VKAPI_CALL describe_layout(VkDevice handle, VkImage image,
 	const VkImageSubresource *part, VkSubresourceLayout *layout)
 {
 	VkImageSubresource real = *part;
+	/* Only one with several areas has a second. */
 	if (real.aspectMask >= VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT)
 		real.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	device_of(handle).GetImageSubresourceLayout(handle, image, &real, layout);
@@ -719,6 +930,14 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL find_in_device(VkDevice handle, const c
 		{"vkGetDeviceBufferMemoryRequirementsKHR", plain(describe_buffer_memory)},
 		{"vkGetImageDrmFormatModifierPropertiesEXT", plain(describe_modifier)},
 		{"vkGetImageSubresourceLayout", plain(describe_layout)},
+		{"vkGetDeviceQueue", plain(find_queue)},
+		{"vkGetDeviceQueue2", plain(find_queue2)},
+		{"vkQueueSubmit", plain(submit)},
+		{"vkQueueSubmit2", plain(submit2)},
+		{"vkQueueSubmit2KHR", plain(submit2)},
+		{"vkQueueBindSparse", plain(bind_sparse)},
+		{"vkQueueWaitIdle", plain(wait_for_queue)},
+		{"vkDeviceWaitIdle", plain(wait_for_device)},
 	};
 	if (const auto own = of(entries, name); own != nullptr)
 		return own;
@@ -730,6 +949,19 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL find_in_device(VkDevice handle, const c
 VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo *info,
 	const VkAllocationCallbacks *, VkInstance *made)
 {
+	const auto *const program = info->pApplicationInfo;
+	const bool for_windows = program != nullptr && program->pApplicationName != nullptr &&
+		program->pApplicationName == windows;
+	std::unique_lock windows_lock{state().windows_mutex, std::defer_lock};
+	if (for_windows) {
+		windows_lock.lock();
+		std::unique_lock lock{state().mutex};
+		if (state().for_windows != nullptr) {
+			++state().for_windows->programs;
+			*made = state().for_windows->handle;
+			return VK_SUCCESS;
+		}
+	}
 	const VkResult result = reinterpret_cast<PFN_vkCreateInstance>(
 		driver(nullptr, "vkCreateInstance"))(info, nullptr, made);
 	if (result != VK_SUCCESS) {
@@ -752,7 +984,10 @@ VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo *info,
 	LOOK_UP(GetDeviceProcAddr);
 	LOOK_UP(DestroyInstance);
 #undef LOOK_UP
+	instance->for_windows = for_windows;
 	std::unique_lock lock{state().mutex};
+	if (for_windows)
+		state().for_windows = instance.get();
 	state().instances[*made] = std::move(instance);
 	return result;
 }
@@ -778,6 +1013,81 @@ Block *lend(std::uint64_t memory, std::uint32_t type, std::size_t size,
 	std::unique_lock lock{state().mutex};
 	state().figures.memory += size;
 	return block;
+}
+
+Film lend_film(bool pairs, unsigned width, unsigned height)
+{
+	Device *device{};
+	{
+		std::shared_lock lock{state().mutex};
+		if (state().devices.empty())
+			return {};
+		device = state().devices.begin()->second;
+		device->users.fetch_add(1, std::memory_order_relaxed);
+	}
+	const VkImageCreateInfo info{
+		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+		.imageType = VK_IMAGE_TYPE_2D,
+		.format = pairs ? VK_FORMAT_G8_B8R8_2PLANE_420_UNORM : VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM,
+		.extent = {width, height, 1},
+		.mipLevels = 1,
+		.arrayLayers = 1,
+		.samples = VK_SAMPLE_COUNT_1_BIT,
+		.tiling = VK_IMAGE_TILING_LINEAR,
+		.usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+	};
+	Film film;
+	VkImage image{};
+	VkMemoryRequirements2 needed{.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+	VkResult result = device->CreateImage(device->handle, &info, nullptr, &image);
+	if (result == VK_SUCCESS) {
+		for (std::uint32_t i = 0; i < areas_of(info.format); ++i) {
+			const VkImageSubresource part{
+				static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_PLANE_0_BIT << i), 0, 0};
+			VkSubresourceLayout layout{};
+			device->GetImageSubresourceLayout(device->handle, image, &part, &layout);
+			film.areas.at(i) = {layout.offset, layout.rowPitch};
+		}
+		device->DestroyImage(device->handle, image, nullptr);
+		const VkDeviceImageMemoryRequirements question{
+			.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS, .pCreateInfo = &info};
+		device->GetDeviceImageMemoryRequirements(device->handle, &question, &needed);
+	}
+	constexpr VkMemoryPropertyFlags wanted =
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	std::uint32_t type = 0;
+	while (type < device->types.memoryTypeCount &&
+		((needed.memoryRequirements.memoryTypeBits >> type & 1U) == 0 ||
+			(device->types.memoryTypes[type].propertyFlags & wanted) != wanted))
+		++type;
+	const std::size_t size = needed.memoryRequirements.size;
+	VkDeviceMemory memory{};
+	void *pointer{};
+	if (result == VK_SUCCESS)
+		result = type == device->types.memoryTypeCount ? VK_ERROR_FEATURE_NOT_PRESENT : [&] {
+			const VkMemoryAllocateInfo all{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+				.allocationSize = size, .memoryTypeIndex = type};
+			return device->AllocateMemory(device->handle, &all, nullptr, &memory);
+		}();
+	if (result == VK_SUCCESS)
+		result = device->MapMemory(device->handle, memory, 0, VK_WHOLE_SIZE, 0, &pointer);
+	static std::atomic<unsigned> said;
+	if (result != VK_SUCCESS || said.fetch_add(1, std::memory_order_relaxed) == 0)
+		(void)std::fprintf(stderr, "vulkan: a film's picture of %ux%u%s: %zu KiB, %zu bytes in a row "
+			"(result %d)\n", width, height, pairs ? ", colours in pairs" : "", size >> 10,
+			film.areas[0].stride, result);
+	if (result != VK_SUCCESS) {
+		if (memory != VK_NULL_HANDLE)
+			device->FreeMemory(device->handle, memory, nullptr);
+		leave(device);
+		return {};
+	}
+	film.block = lend(reinterpret_cast<std::uint64_t>(memory), type, size, [device, memory] {
+		device->FreeMemory(device->handle, memory, nullptr);
+		leave(device);
+	});
+	film.block->pointer = static_cast<std::byte *>(pointer);
+	return film;
 }
 
 DoorFigures door_figures() noexcept

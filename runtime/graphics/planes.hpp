@@ -7,6 +7,7 @@
 #pragma once
 
 #include "runtime/graphics/gallium.hpp"
+#include "runtime/venus/door.hpp"
 
 namespace ouncarium::graphics {
 
@@ -15,6 +16,11 @@ inline constexpr std::uint32_t knows_planes = 1U << 20U;
 
 class Planes final {
 public:
+	Planes() = default;
+	Planes(const Planes &) = delete;
+	Planes &operator=(const Planes &) = delete;
+	~Planes();
+
 	/* Null when the flags do not fit the shape. */
 	[[nodiscard]] static std::shared_ptr<Planes> make(const Shape &shape);
 	[[nodiscard]] static bool asked_for(const Shape &shape) noexcept;
@@ -28,6 +34,8 @@ public:
 	[[nodiscard]] Texture area(pipe_context &pipe, unsigned number);
 	/* All of them in one image of bytes, for every other use. */
 	[[nodiscard]] Texture image(pipe_context &pipe) const;
+	/* Memory for Vulkan programs, which always has what is in here. Null when there is none. */
+	[[nodiscard]] venus::Block *lend();
 
 private:
 	struct Area final {
@@ -49,6 +57,9 @@ private:
 	unsigned rows_{};
 	std::vector<std::byte> bytes_;
 	std::vector<Area> areas_;
+	venus::Film film_;
+
+	void give(std::size_t number, unsigned first, unsigned end);
 };
 
 } // namespace ouncarium::graphics

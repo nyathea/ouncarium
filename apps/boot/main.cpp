@@ -95,6 +95,8 @@ constexpr const char *android_programs_done = "sdmc:/switch/ouncarium/android/of
 constexpr const char *android_gpu_memory = "sdmc:/switch/ouncarium/android/gpu-memory.txt";
 /* There while a PC may install apps. */
 constexpr const char *android_apps = "sdmc:/switch/ouncarium/android/pc-apps.on";
+/* There when Android shall draw its windows with OpenGL ES, as before version 20261228-test12. */
+constexpr const char *android_opengl = "sdmc:/switch/ouncarium/android/opengl.on";
 constexpr const char *android_data = "sdmc:/switch/ouncarium/android/data.img";
 /* There while Linux may move memory to the SD card. */
 constexpr const char *android_swap = "sdmc:/switch/ouncarium/android/swap.img";
@@ -1138,6 +1140,13 @@ bool prepare_android(Choice &choice)
 	using namespace ouncarium::devices;
 	/* Without the GPU, Android's log still says a lot. */
 	const bool draws = open_graphics();
+	/* What Android draws its windows with. Vulkan goes to the driver as it is, OpenGL ES is
+	 * decoded and made anew on the way. */
+	const bool with_vulkan = draws && renderer->vulkan() != nullptr && access(android_opengl, F_OK) != 0;
+	for (std::string &option : choice.arguments)
+		if (option == "androidboot.hardware.guest_hwui_renderer=skiagl" && with_vulkan)
+			option.replace(option.size() - 2, 2, "vk");
+	say("Android draws its windows with %s.", with_vulkan ? "Vulkan" : "OpenGL ES");
 	/* The guest's rules for the graphics card are for the first device. */
 	auto card = std::make_unique<Gpu>(console_screen,
 		draws ? renderer : ouncarium::graphics::make_blank_renderer());

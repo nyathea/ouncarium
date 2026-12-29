@@ -2,6 +2,7 @@
 #include "runtime/graphics/planes.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace ouncarium::graphics {
 namespace {
@@ -116,12 +117,49 @@ bool Planes::transfer(const Transfer &transfer, const GuestMemory &memory)
 		const auto from = std::size_t{box.y} * stride_;
 		const auto to = std::size_t{box.y + box.height} * stride_;
 		for (auto &area : areas_)
-			if (to > area.start)
-				area.change(static_cast<unsigned>((std::max(from, area.start) - area.start) /
-						area.stride),
-					static_cast<unsigned>((to - area.start + area.stride - 1) / area.stride));
+			if (to > area.start) {
+				const auto first = static_cast<unsigned>(
+					(std::max(from, area.start) - area.start) / area.stride);
+				const auto end = static_cast<unsigned>(
+					(to - area.start + area.stride - 1) / area.stride);
+				area.change(first, end);
+				give(static_cast<std::size_t>(&area - areas_.data()), first, end);
+			}
 	}
 	return fits;
+}
+
+Planes::~Planes()
+{
+	if (film_.block != nullptr)
+		venus::drop(*film_.block);
+}
+
+venus::Block *Planes::lend()
+{
+	if (film_.block == nullptr) {
+		film_ = venus::lend_film(areas_.size() == 2, areas_[0].width, areas_[0].rows);
+		if (film_.block == nullptr)
+			return nullptr;
+		for (std::size_t number = 0; number < areas_.size(); ++number)
+			give(number, 0, areas_[number].rows);
+	}
+	venus::hold(*film_.block);
+	return film_.block;
+}
+
+/* Some rows to the memory for Vulkan programs. */
+void Planes::give(std::size_t number, unsigned first, unsigned end)
+{
+	if (film_.block == nullptr)
+		return;
+	const auto &area = areas_[number];
+	/* Android has red before blue when each has its own area, Vulkan has blue first. */
+	const auto &there = film_.areas[areas_.size() == 3 && number != 0 ? 3 - number : number];
+	const std::size_t length = std::size_t{area.width} * util_format_get_blocksize(area.format);
+	for (unsigned row = first; row < std::min(end, area.rows); ++row)
+		std::memcpy(film_.block->pointer + there.start + row * there.stride,
+			&bytes_[area.start + std::size_t{row} * area.stride], length);
 }
 
 void Planes::upload(pipe_context &pipe)

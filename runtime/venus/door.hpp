@@ -11,6 +11,8 @@
 
 #include "runtime/venus/memory.hpp"
 
+#include <array>
+
 namespace ouncarium::venus {
 
 /* The driver's vkGetInstanceProcAddr. Before the first context. */
@@ -21,9 +23,23 @@ void set_driver(void *get_instance_proc_addr) noexcept;
 [[nodiscard]] Block *lend(std::uint64_t memory, std::uint32_t type, std::size_t size,
 	std::function<void()> release);
 
+/* Memory for a picture of a film, for the guest's Vulkan programs, where the CPU can write it.
+ * The driver says how it wants the areas to lie: brightness, then pairs of both colours, or blue
+ * and then red. No block when it cannot, or when no program has a device. */
+struct Film final {
+	struct Area final {
+		std::size_t start{}, stride{};
+	};
+	Block *block{};
+	std::array<Area, 3> areas{};
+};
+[[nodiscard]] Film lend_film(bool pairs, unsigned width, unsigned height);
+
 struct DoorFigures final {
 	unsigned devices{};
 	unsigned devices_ever{};
+	/* Programs whose windows Android draws with the one device for that. */
+	unsigned windows{};
 	std::uint64_t memory{};
 	std::uint64_t shared_images{};
 	std::uint64_t refused{};

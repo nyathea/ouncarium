@@ -153,6 +153,9 @@ private:
 	bool put_on_screen();
 	/* On the thread of the guest's requests. */
 	venus::Block *lend(std::uint32_t resource);
+	[[nodiscard]] bool can_lend() const;
+	/* Memory of its own, and every use that a Vulkan program may have for it. */
+	void prepare_to_lend(pipe_resource &wanted) const;
 	/* What Vulkan programs drew may be in the caches of the GPU as it was before. */
 	void see_others(pipe_context &pipe);
 	std::unique_lock<std::mutex> lock_soon();
@@ -290,6 +293,11 @@ bool Virgl::create_resource(std::uint32_t resource, const Shape &shape)
 		shape.layers <= largest && (shape.target == PIPE_BUFFER ||
 			(wanted.format != PIPE_FORMAT_NONE && shape.width <= largest &&
 			 shape.height <= largest && supported(wanted.bind)));
+	/* A window's picture. A Vulkan program takes it most of the time, see lend(). */
+	if (valid && (shape.bind & (VIRGL_BIND_SCANOUT | VIRGL_BIND_SHARED)) != 0 &&
+	    shape.target == PIPE_TEXTURE_2D && shape.samples <= 1 && shape.last_level == 0 &&
+	    bytes_of(shape) >= std::size_t{256} << 10 && can_lend())
+		prepare_to_lend(wanted);
 	auto *const made = valid ? screen_->resource_create(screen_.get(), &wanted) : nullptr;
 	if (made == nullptr) {
 		complain("no resource of target %u, %s, %ux%ux%u, %u layers, %u levels, %u samples, "
@@ -322,6 +330,20 @@ bool Virgl::create_blob(std::uint32_t context, std::uint32_t resource, std::uint
 	return create_resource(resource, shape);
 }
 
+bool Virgl::can_lend() const
+{
+	return std::string_view{screen_->get_name(screen_.get())}.find("zink") == 0;
+}
+
+void Virgl::prepare_to_lend(pipe_resource &wanted) const
+{
+	wanted.flags |= lend_flag;
+	wanted.bind |= PIPE_BIND_SAMPLER_VIEW | mutable_bind;
+	for (const unsigned use : {PIPE_BIND_RENDER_TARGET, PIPE_BIND_SHADER_IMAGE})
+		if (screen_->is_format_supported(screen_.get(), wanted.format, wanted.target, 0, 0, use))
+			wanted.bind |= use;
+}
+
 /* A picture's memory can be compressed, or part of a larger piece. For others it gets memory
  * of its own that is neither. */
 venus::Block *Virgl::lend(std::uint32_t resource)
@@ -332,11 +354,20 @@ venus::Block *Virgl::lend(std::uint32_t resource)
 	const auto found = resources_.find(resource);
 	if (found == resources_.end())
 		return nullptr;
+	if (const auto &planes = found->second.planes; planes != nullptr)
+		return planes->lend();
 	auto &texture = found->second.texture;
-	if (texture == nullptr || texture->target == PIPE_BUFFER ||
-	    std::string_view{screen_->get_name(screen_.get())}.find("zink") != 0) {
+	if (texture == nullptr || texture->target == PIPE_BUFFER || !can_lend()) {
 		complain("resource %u is nothing for Vulkan", resource);
 		return nullptr;
+	}
+	std::uint64_t memory{}, size{};
+	unsigned type{};
+	/* Made for it from the start. */
+	if (zink_resource_lend(texture.get(), &memory, &type, &size)) {
+		hand_over();
+		lent_ = true;
+		return venus::lend(memory, type, size, [keep = texture]() mutable { keep.reset(); });
 	}
 	pipe_resource wanted{};
 	wanted.target = texture->target;
@@ -347,14 +378,9 @@ venus::Block *Virgl::lend(std::uint32_t resource)
 	wanted.array_size = texture->array_size;
 	wanted.last_level = texture->last_level;
 	wanted.usage = PIPE_USAGE_DEFAULT;
-	wanted.flags = lend_flag;
-	wanted.bind = texture->bind | PIPE_BIND_SAMPLER_VIEW | mutable_bind;
-	for (const unsigned use : {PIPE_BIND_RENDER_TARGET, PIPE_BIND_SHADER_IMAGE})
-		if (screen_->is_format_supported(screen_.get(), wanted.format, wanted.target, 0, 0, use))
-			wanted.bind |= use;
+	wanted.bind = texture->bind;
+	prepare_to_lend(wanted);
 	auto *const made = screen_->resource_create(screen_.get(), &wanted);
-	std::uint64_t memory{}, size{};
-	unsigned type{};
 	if (made == nullptr || !zink_resource_lend(made, &memory, &type, &size)) {
 		complain("no picture for Vulkan: %s, %ux%u", util_format_name(wanted.format),
 			wanted.width0, wanted.height0);

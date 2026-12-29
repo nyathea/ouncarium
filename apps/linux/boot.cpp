@@ -248,6 +248,7 @@ int main(int argc, char **argv)
 		return 125;
 	}
 	/* Android's rules know the graphics card as the first device. */
+	static ouncarium::devices::Gpu *card;
 	if (driver != nullptr) {
 		using namespace ouncarium;
 		auto renderer = std::string_view{driver} == "blank" ? graphics::make_blank_renderer() :
@@ -257,7 +258,9 @@ int main(int argc, char **argv)
 			});
 		if (renderer == nullptr)
 			return 125;
-		devices::add(std::make_unique<devices::Gpu>(screen, std::move(renderer)));
+		auto made = std::make_unique<devices::Gpu>(screen, std::move(renderer));
+		card = made.get();
+		devices::add(std::move(made));
 	}
 	if (network)
 		ouncarium::devices::add(std::make_unique<ouncarium::devices::Network>(
@@ -344,6 +347,10 @@ int main(int argc, char **argv)
 				before = use;
 				if (const auto beat = ouncarium::beat::describe(); !beat.empty())
 					std::fprintf(stderr, "%s", beat.c_str());
+				if (card == nullptr)
+					continue;
+				if (const auto vulkan = card->describe_vulkan(); !vulkan.empty())
+					std::fprintf(stderr, "%s\n", vulkan.c_str());
 			}
 		}}.detach();
 	const int status = ouncarium::run_kernel(image.entry(block_address),

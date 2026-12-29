@@ -1,0 +1,23 @@
+Two threads of each program only wait: one for the GPU, one for the time to say that the ring
+is alive. They need no stack for a compiler of shaders.
+
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -778,6 +778,7 @@
+ 
+    ctx->ring_monitor.report_period_us = report_period_us;
+    ctx->ring_monitor.started = true;
++   venus_thread_waits();
+    ret = thrd_create(&ctx->ring_monitor.thread, vkr_context_ring_monitor_thread, ctx);
+    if (ret != thrd_success)
+       goto err_monitor_thrd_create;
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -213,6 +213,7 @@
+ 
+    list_inithead(&queue->sync_thread.syncs);
+ 
++   venus_thread_waits();
+    ret = thrd_create(&queue->sync_thread.thread, vkr_queue_thread, queue);
+    if (ret != thrd_success)
+       goto fail_thrd_create;

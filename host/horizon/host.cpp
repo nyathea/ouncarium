@@ -11,6 +11,7 @@
 #include <bit>
 #include <cstdio>
 #include <new>
+#include <utility>
 
 #include <switch.h>
 
@@ -83,6 +84,13 @@ void ouncarium_describe_heap(char *text, size_t size);
 int __real_pthread_create(pthread_t *thread, const pthread_attr_t *attributes,
 	void *(*entry)(void *), void *argument);
 
+/* For the next thread that this one makes (runtime/venus/include/port.h). */
+static thread_local bool next_waits;
+void venus_thread_waits(void)
+{
+	next_waits = true;
+}
+
 /* The link uses --wrap=pthread_create, which also covers std::thread. */
 int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attributes,
 	void *(*entry)(void *), void *argument)
@@ -99,7 +107,9 @@ int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attributes,
 		(void)pthread_attr_init(&own);
 	std::size_t stack = 0;
 	(void)pthread_attr_getstacksize(&own, &stack);
-	stack = std::max(stack, usual_stack);
+	/* Each program with Vulkan has two threads that never draw. */
+	const bool waits = std::exchange(next_waits, false);
+	stack = waits ? std::size_t{128} << 10 : std::max(stack, usual_stack);
 	auto *start = new (std::nothrow) Start{entry, argument};
 	if (start == nullptr)
 		return 12; /* ENOMEM */
@@ -112,7 +122,7 @@ int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attributes,
 	}
 	if (result != 0)
 		delete start;
-	if (result != 0 || stack < usual_stack) {
+	if (result != 0 || (stack < usual_stack && !waits)) {
 		static unsigned said;
 		if (__atomic_fetch_add(&said, 1U, __ATOMIC_RELAXED) < 8) {
 			char heap[400];

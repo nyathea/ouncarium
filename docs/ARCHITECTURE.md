@@ -171,8 +171,12 @@ and a driver that exports it. `memory.cpp` hands out numbers instead, and `door.
 
 - **The window.** Android maps the GPU's memory into its programs. The graphics card has 4 GiB of addresses above all RAM for
   that. They are addresses, no memory: `runtime/kernel/window.cpp` knows what is there.
-- **Pictures** of a Vulkan program's window are copied once into memory that is neither compressed nor part of
-  a larger piece (`patches/mesa/0004`), and both sides use that.
+- **Android's windows** are drawn with Vulkan too (`skiavk`): the program changes that in Android's start options. A file
+  `opengl.on` in `/switch/ouncarium/android/` brings OpenGL ES back. Each of Android's programs asks for a device of its own,
+  which costs 32 MiB in the driver, so `door.cpp` gives all of them the same one. Programs that use Vulkan themselves have theirs.
+- **Pictures** of windows get memory that is neither compressed nor part of a larger piece (`patches/mesa/0004`), and both
+  sides use that. Smaller ones are copied into such memory when a Vulkan program takes them.
+- **Pictures of films** in a window (`planes.cpp`) lie row by row in memory that the CPU writes, as the driver wants it.
 - **Limits:** eight Vulkan devices at once, one of them ours. A program's own pipeline cache is ignored.
 
 ### Borrowed RAM

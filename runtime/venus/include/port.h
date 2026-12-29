@@ -25,6 +25,8 @@ int venus_unmap(void *address, size_t size);
 int venus_create_file(off_t size, const char *name);
 int venus_create_other_file(off_t size, const char *name);
 void venus_rest(unsigned nanoseconds);
+/* The next thread that this one makes does no more than wait. */
+void venus_thread_waits(void);
 
 #ifdef __SWITCH__
 /* newlib has it, but hides it. */
