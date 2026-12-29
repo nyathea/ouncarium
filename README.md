@@ -32,10 +32,11 @@ The first start makes the disk that Android writes to, 8 GB unless you choose a 
 ## Use
 
 The menu works like a boot loader's: the directional buttons or the left stick choose an entry, A starts it, B goes back
-and + leaves. Everything else is in *Options*: clocks, CPU cores, Android's disk, swap, apps from a PC, and a test of the
+and + leaves. Everything else is in *Options*: clocks, CPU cores, the performance overlay, Android's disk, swap, apps from a PC, and a test of the
 graphics and the video decoder. Ouncarium remembers what you choose.
 
-While Android runs, − changes between its picture and its log. **To end it**, use Android's own power
+While Android runs, − changes between its picture and its log, and X shows frames per second, load and memory in a
+corner. **To end it**, use Android's own power
 menu: swipe down from the top of the screen and touch the power sign. Pressing + twice ends it at once and
 can lose what was changed in the last seconds.
 

@@ -10,6 +10,7 @@
 #include "disk.hpp"
 #include "menu.hpp"
 #include "display.hpp"
+#include "overlay.hpp"
 #include "host/horizon/kernel_files.hpp"
 #include "internet.hpp"
 #include "profile.hpp"
@@ -154,6 +155,8 @@ Display display;
 Clocks clocks{Speed::megahertz};
 /* Together with guest_cpus, what the menu remembers in the file of settings. */
 bool fast_clocks = true;
+/* The X button changes it while Android runs. */
+bool shows_overlay = false;
 
 /* A copy on the SD card of what is on the screen. */
 class Log final {
@@ -636,6 +639,8 @@ void load_settings()
 	for (std::string setting; file >> setting;) {
 		if (setting == "clocks=off")
 			fast_clocks = false;
+		else if (setting == "overlay=on")
+			shows_overlay = true;
 		else if (setting == "cpus=" + std::to_string(few_cpus))
 			guest_cpus = std::min(few_cpus, all_cpus());
 	}
@@ -645,7 +650,8 @@ void save_settings()
 {
 	/* What is not in it is as it comes, so that all CPUs stay all of them. */
 	std::ofstream file{settings_file, std::ios::trunc};
-	file << "clocks=" << (fast_clocks ? "on" : "off") << "\ncpus=";
+	file << "clocks=" << (fast_clocks ? "on" : "off") << "\noverlay=" <<
+		(shows_overlay ? "on" : "off") << "\ncpus=";
 	if (guest_cpus == all_cpus())
 		file << "all\n";
 	else
@@ -841,7 +847,7 @@ bool download_android()
 /* Returns what to start, if it is one of the options, and nothing otherwise. */
 const Choice *change_options(bool &open_program)
 {
-	enum class Option { clocks, cpus, disk, swap, apps, code, test, back };
+	enum class Option { clocks, cpus, overlay, disk, swap, apps, code, test, back };
 	std::size_t at = 0;
 	for (;;) {
 		const auto files = find_android_files();
@@ -859,6 +865,9 @@ const Choice *change_options(bool &open_program)
 		if (all_cpus() > few_cpus)
 			add(Option::cpus, {"CPU cores for Android", std::to_string(guest_cpus) + " of " +
 				std::to_string(all_cpus()), "All of them are the fastest.", true});
+		add(Option::overlay, {"Performance overlay", shows_overlay ? "On" : "Off",
+			"Frames per second, load, memory, clocks and more in a corner of Android's picture. "
+			"The X button turns it on and off at any time.", true});
 		add(Option::disk, {"Android's disk", disk == 0 ? size_of(usual_disk * gibibyte) : size_of(disk),
 			disk == 0 ? "It is made at the first start." : "It can be made larger."});
 		add(Option::swap, {"Swap on the SD card", swap == 0 ? "Off" : size_of(swap),
@@ -893,6 +902,10 @@ const Choice *change_options(bool &open_program)
 			break;
 		case Option::cpus:
 			guest_cpus = guest_cpus == few_cpus ? all_cpus() : few_cpus;
+			save_settings();
+			break;
+		case Option::overlay:
+			shows_overlay = !shows_overlay;
 			save_settings();
 			break;
 		case Option::disk:
@@ -988,7 +1001,7 @@ const Choice *choose()
 class PowerButton final {
 public:
 	static constexpr const char *help =
-		"-: Android's picture or this log   + twice: end Android";
+		"-: Android's picture or this log   X: performance overlay   + twice: end Android";
 
 	/* Somebody should read what it says. */
 	[[nodiscard]] bool is_pressed() const { return stage_ != Stage::idle; }
@@ -1347,7 +1360,7 @@ public:
 			static_cast<double>(code.wait_nanoseconds - code_.wait_nanoseconds) / 1e6);
 		code_ = code;
 		if (graphics_card != nullptr) {
-			const auto card = graphics_card->take_use();
+			const auto card = graphics_card->take_use(ouncarium::devices::Gpu::Reader::log);
 			put("late pictures: %u over 25 ms, %u over 50, %u over 150, longest %.0f; "
 				"drawing %.0f%%, longest %.0f ms; GPU %.1f ms for a picture, longest %.0f\n",
 				card.over_25, card.over_50, card.over_150, card.longest_gap,
@@ -1512,6 +1525,12 @@ void run(const Choice &chosen)
 	u64 counted = start;
 	Use use;
 	GpuLoad gpu_load;
+	std::optional<PerformanceOverlay> overlay;
+	if (renderer != nullptr) {
+		overlay.emplace(PerformanceOverlay::Sources{.renderer = *renderer, .clocks = clocks, .gpu = gpu_load,
+			.card = graphics_card, .network = network_card, .cpus = guest_cpus});
+		overlay->set_on(shows_overlay);
+	}
 	bool told_gpu_failure = false;
 	std::string vulkan_use, lent;
 	std::optional<TouchReader> touches;
@@ -1580,12 +1599,19 @@ void run(const Choice &chosen)
 			}
 			if (touches)
 				touches->set_covered(shows_log);
+			if ((display.pressed() & HidNpadButton_X) != 0) {
+				shows_overlay = !shows_overlay;
+				overlay->set_on(shows_overlay);
+				save_settings();
+				log_file.add(shows_overlay ? "overlay: on\n" : "overlay: off\n");
+			}
 			const u64 now = armGetSystemTick();
-			if (round % 16 == 0)
+			if (round % (shows_overlay ? 4 : 16) == 0)
 				gpu_load.sample();
+			overlay->frame();
 			if (now - counted >= 10 * armGetSystemTickFreq()) {
 				const auto count = renderer->pictures();
-				if (const auto load = gpu_load.take(); load && count != pictures) {
+				if (const auto load = gpu_load.take(GpuLoad::Reader::log); load && count != pictures) {
 					char text[60];
 					std::snprintf(text, sizeof(text), "GPU: %.0f%% busy, %.0f%% at the most\n",
 						load->average, load->most);

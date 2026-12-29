@@ -172,6 +172,8 @@ public:
 	}
 	bool cover(const Picture &) override { return false; }
 	bool uncover() override { return true; }
+	void set_overlay(const Picture *, float) override {}
+	void update_overlay() override {}
 	std::uint64_t pictures() const noexcept override
 	{
 		return pictures_.load(std::memory_order_relaxed);

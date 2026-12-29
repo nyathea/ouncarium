@@ -52,7 +52,9 @@ std::uint32_t mix(std::uint32_t one, std::uint32_t other)
 	return ((one >> 1) & 0x7f7f7f) + ((other >> 1) & 0x7f7f7f) | 0xff000000;
 }
 
-const std::uint16_t *glyph_of(char32_t character)
+} // namespace
+
+const std::uint16_t *glyph_rows(char32_t character)
 {
 	const auto *const found = std::lower_bound(std::begin(font_characters),
 		std::end(font_characters), character,
@@ -62,8 +64,6 @@ const std::uint16_t *glyph_of(char32_t character)
 	/* A full block in half tone for what the font lacks. */
 	return font_rows[known ? found->glyph : character == 0 ? ' ' : 0xb1];
 }
-
-} // namespace
 
 Screen::Screen(int width, int height)
 	: width_{width}, height_{height}, rows_{(height - 16) / cell_height},
@@ -95,7 +95,7 @@ void Screen::fill(int left, int top, int width, int height, std::uint32_t colour
 void Screen::glyph(int left, int top, char32_t character, std::uint32_t ink,
 	std::uint32_t paper, bool bold, bool underlined)
 {
-	const std::uint16_t *const rows = glyph_of(character);
+	const std::uint16_t *const rows = glyph_rows(character);
 	for (int y = 0; y < cell_height; ++y) {
 		unsigned bits = rows[y];
 		if (bold)
@@ -133,7 +133,7 @@ void Screen::draw_help()
 		if (left + 8 > width_)
 			break;
 		const std::uint16_t *const rows =
-			glyph_of(static_cast<unsigned char>(character));
+			glyph_rows(static_cast<unsigned char>(character));
 		for (int y = 0; y < 16; ++y)
 			for (int x = 0; x < 8; ++x) {
 				const int shift = 14 - 2 * x;

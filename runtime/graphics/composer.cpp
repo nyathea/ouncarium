@@ -51,7 +51,35 @@ void *translate(const char *text, pipe_context &pipe, bool vertex)
 	return vertex ? pipe.create_vs_state(&pipe, &state) : pipe.create_fs_state(&pipe, &state);
 }
 
+/* From the corner of the screen, in its pixels. */
+constexpr int overlay_place = 12;
+
 } // namespace
+
+void Overlay::draw(pipe_context &pipe, pipe_resource &picture) const
+{
+	if (texture == nullptr)
+		return;
+	const auto on_screen = [this](unsigned pixels) {
+		return static_cast<int>(std::lround(static_cast<float>(pixels) * size));
+	};
+	pipe_blit_info info{};
+	info.mask = PIPE_MASK_RGBA;
+	info.src.resource = texture.get();
+	info.src.format = texture->format;
+	u_box_2d(0, 0, static_cast<int>(texture->width0), static_cast<int>(texture->height0),
+		&info.src.box);
+	info.dst.resource = &picture;
+	info.dst.format = picture.format;
+	u_box_2d(overlay_place, overlay_place, on_screen(texture->width0), on_screen(texture->height0),
+		&info.dst.box);
+	if (info.dst.box.x + info.dst.box.width > static_cast<int>(picture.width0) ||
+	    info.dst.box.y + info.dst.box.height > static_cast<int>(picture.height0))
+		return;
+	info.filter = size == 1 ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+	info.alpha_blend = true;
+	pipe.blit(&pipe, &info);
+}
 
 Composer::Composer(pipe_context &pipe)
 	: pipe_{pipe}, cso_{cso_create_context(&pipe, 0)},

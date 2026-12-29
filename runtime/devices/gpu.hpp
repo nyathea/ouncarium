@@ -6,6 +6,7 @@
 #include "runtime/devices/virtio.hpp"
 #include "runtime/graphics/renderer.hpp"
 
+#include <array>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -38,8 +39,9 @@ public:
 		/* From then on until the host's GPU is done. */
 		double waiting{}, longest_waiting{};
 	};
-	/* Since the last call. On any thread. */
-	[[nodiscard]] Use take_use();
+	/* Since this reader's last call. On any thread. */
+	enum class Reader : unsigned { log, overlay, count };
+	[[nodiscard]] Use take_use(Reader reader);
 	/* About the programs that use Vulkan; empty when there are none. On any thread. */
 	[[nodiscard]] std::string describe_vulkan();
 
@@ -104,7 +106,7 @@ private:
 	std::deque<VulkanFenced> vulkan_waiting_, vulkan_done_;
 
 	std::mutex use_mutex_;
-	Use use_;
+	std::array<Use, static_cast<unsigned>(Reader::count)> use_;
 	std::string vulkan_use_;
 	unsigned long long vulkan_described_{};
 	unsigned long long last_picture_{};

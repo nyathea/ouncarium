@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -52,17 +53,21 @@ public:
 	/* Only while the graphics driver is open. */
 	void sample();
 	void close();
-	/* The average and the most since the last call, in percent. */
+	/* The average and the most since this reader's last call, in percent. */
+	enum class Reader : unsigned { log, overlay, count };
 	struct Taken final {
 		double average, most;
 	};
-	[[nodiscard]] std::optional<Taken> take();
+	[[nodiscard]] std::optional<Taken> take(Reader reader);
 	/* Why there is none, or 0. */
 	[[nodiscard]] std::uint32_t failure() const { return failure_; }
 
 private:
 	std::uint32_t file_{}, failure_{};
 	bool open_{};
-	std::uint64_t sum_{};
-	std::uint32_t most_{}, samples_{};
+	struct Samples final {
+		std::uint64_t sum;
+		std::uint32_t most, count;
+	};
+	std::array<Samples, static_cast<unsigned>(Reader::count)> samples_{};
 };

@@ -42,6 +42,8 @@ void settle() noexcept;
 /* Whether somebody still has any: then RAM has to stay where it is. */
 [[nodiscard]] bool in_use() noexcept;
 
+/* What the GPU has of Linux's RAM now. */
+[[nodiscard]] std::size_t lent() noexcept;
 /* A line for the log; empty when nothing was ever lent. */
 [[nodiscard]] std::string describe();
 

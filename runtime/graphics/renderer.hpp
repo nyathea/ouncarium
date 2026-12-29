@@ -195,6 +195,13 @@ public:
 	 * thread. */
 	virtual bool cover(const Picture &picture) = 0;
 	virtual bool uncover() = 0;
+	/* A small one that stays in the upper left corner of each picture of the guest's, blended by
+	 * its alpha, which the colours are not multiplied with. `size` is how large it is on the
+	 * screen. Null takes it away. The guest's next picture brings the change along, and when
+	 * none comes, update_overlay() does, which wants to be called often. Neither waits for the
+	 * driver. On any thread. */
+	virtual void set_overlay(const Picture *picture, float size) = 0;
+	virtual void update_overlay() = 0;
 	/* How many pictures the guest has finished. On any thread. */
 	[[nodiscard]] virtual std::uint64_t pictures() const noexcept = 0;
 };

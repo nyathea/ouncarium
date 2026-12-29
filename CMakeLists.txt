@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.25)
 project(ouncarium LANGUAGES C CXX ASM)
 
 # The day of the build: 20261228.0 for a release, 20261228-test1 before it.
-set(OUNCARIUM_VERSION 20261229-test3)
+set(OUNCARIUM_VERSION 20261229-test4)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -311,6 +311,7 @@ add_library(kernel_runtime STATIC
     runtime/kernel/limits.cpp
     runtime/kernel/run.cpp
     runtime/kernel/lending.cpp
+    runtime/kernel/memory_use.cpp
     runtime/kernel/app_code.cpp
     runtime/kernel/window.cpp
     runtime/video/headers.cpp
@@ -391,6 +392,7 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
 
     # A terminal and its picture; without anything of a host's.
     add_library(terminal STATIC
+        runtime/terminal/meters.cpp
         runtime/terminal/screen.cpp
         runtime/terminal/terminal.cpp
     )
@@ -438,6 +440,7 @@ if(OUNCARIUM_HOST STREQUAL "horizon")
         apps/boot/internet.cpp
         apps/boot/main.cpp
         apps/boot/menu.cpp
+        apps/boot/overlay.cpp
         apps/boot/partitions.cpp
         apps/boot/profile.cpp
         apps/boot/programs.cpp

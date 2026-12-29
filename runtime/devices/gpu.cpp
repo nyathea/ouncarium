@@ -125,10 +125,10 @@ void add(double &sum, double &longest, double time)
 
 } // namespace
 
-Gpu::Use Gpu::take_use()
+Gpu::Use Gpu::take_use(Reader reader)
 {
 	const std::lock_guard lock{use_mutex_};
-	return std::exchange(use_, {});
+	return std::exchange(use_[static_cast<unsigned>(reader)], {});
 }
 
 std::string Gpu::describe_vulkan()
@@ -142,16 +142,18 @@ void Gpu::count_picture()
 	const std::lock_guard lock{use_mutex_};
 	const double gap = last_picture_ == 0 ? 0 : milliseconds(last_picture_);
 	last_picture_ = ounce_monotonic_ns();
-	++use_.pictures;
-	if (gap > 1000)
-		return;
-	use_.longest_gap = std::max(use_.longest_gap, gap);
-	if (gap > 150)
-		++use_.over_150;
-	else if (gap > 50)
-		++use_.over_50;
-	else if (gap > 25)
-		++use_.over_25;
+	for (Use &use : use_) {
+		++use.pictures;
+		if (gap > 1000)
+			continue;
+		use.longest_gap = std::max(use.longest_gap, gap);
+		if (gap > 150)
+			++use.over_150;
+		else if (gap > 50)
+			++use.over_50;
+		else if (gap > 25)
+			++use.over_25;
+	}
 }
 
 /* --- fences ---------------------------------------------------------------- */
@@ -168,7 +170,8 @@ void Gpu::wait_for_work()
 		renderer_->wait(*first.work);
 		{
 			const std::lock_guard use{use_mutex_};
-			add(use_.waiting, use_.longest_waiting, milliseconds(first.since));
+			for (Use &use : use_)
+				add(use.waiting, use.longest_waiting, milliseconds(first.since));
 		}
 		lock.lock();
 		done_.push_back(std::move(first));
@@ -499,7 +502,8 @@ void Gpu::handle(Request &&request)
 	const std::lock_guard lock{use_mutex_};
 	if (!vulkan.empty())
 		vulkan_use_ = std::move(vulkan);
-	add(use_.drawing, use_.longest_drawing, milliseconds(start));
+	for (Use &use : use_)
+		add(use.drawing, use.longest_drawing, milliseconds(start));
 }
 
 void Gpu::answer_request(Request &&request)

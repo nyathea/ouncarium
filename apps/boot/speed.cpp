@@ -230,9 +230,11 @@ void GpuLoad::sample()
 		close();
 		return;
 	}
-	sum_ += load;
-	most_ = std::max(most_, load);
-	++samples_;
+	for (Samples &samples : samples_) {
+		samples.sum += load;
+		samples.most = std::max(samples.most, load);
+		++samples.count;
+	}
 }
 
 void GpuLoad::close()
@@ -241,11 +243,10 @@ void GpuLoad::close()
 		(void)nvClose(file_);
 }
 
-std::optional<GpuLoad::Taken> GpuLoad::take()
+std::optional<GpuLoad::Taken> GpuLoad::take(Reader reader)
 {
-	if (samples_ == 0)
+	const Samples samples = std::exchange(samples_[static_cast<unsigned>(reader)], {});
+	if (samples.count == 0)
 		return std::nullopt;
-	const Taken taken{static_cast<double>(sum_) / samples_ / 10, most_ / 10.0};
-	sum_ = samples_ = most_ = 0;
-	return taken;
+	return Taken{static_cast<double>(samples.sum) / samples.count / 10, samples.most / 10.0};
 }

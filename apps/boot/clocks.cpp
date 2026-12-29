@@ -558,3 +558,14 @@ std::string Clocks::describe()
 		static_cast<double>(has_cpu_temperature_ ? temperature(sensors[1]) : 0),
 		has_voltage_ ? voltage() : 0, losses_);
 }
+
+Clocks::Shown Clocks::shown()
+{
+	if (!has_clocks_)
+		return {};
+	const Rates have = now();
+	const float chip = has_temperature_ ? temperature(sensors[0]) : 0,
+		    cores = has_cpu_temperature_ ? temperature(sensors[1]) : 0;
+	return {megahertz(have.cpu), megahertz(have.ram), megahertz(have.gpu),
+		static_cast<double>(chip > cores ? chip : cores)};
+}

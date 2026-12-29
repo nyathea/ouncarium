@@ -150,6 +150,13 @@ int ounce_lender(void);
 int ounce_lend_next(struct ounce_loan *loan);
 void ounce_lend_done(unsigned long long start, unsigned long long bytes);
 
+/* How much memory Linux has, in bytes. */
+struct ounce_memory {
+	unsigned long long all, available;	/* available: without taking any from a program */
+	unsigned long long swap, swap_free;
+};
+void ounce_memory_is(const struct ounce_memory *now);
+
 /* The code of apps that runs often, for the program to make faster code from it. Linux says
  * which files it is in, and reads them for the program. */
 #define OUNCE_RAN_CODE 128

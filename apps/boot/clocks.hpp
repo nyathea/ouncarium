@@ -34,6 +34,11 @@ public:
 	/* For the log: the rates that are set, the temperature, and how often the rates
 	 * were lost. */
 	[[nodiscard]] std::string describe();
+	/* The same as numbers, in MHz and degrees; 0 for what is not known. */
+	struct Shown final {
+		double cpu, ram, gpu, degrees;
+	};
+	[[nodiscard]] Shown shown();
 
 private:
 	struct Rates final {

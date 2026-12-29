@@ -57,11 +57,15 @@ class Memory final : public Window {
 public:
 	explicit Memory(ShowPicture show) : show_{std::move(show)} {}
 
-	bool show(pipe_context &pipe, pipe_resource &picture, unsigned width,
-		unsigned height) override
+	bool show(pipe_context &pipe, pipe_resource &shown, unsigned width,
+		unsigned height, const Overlay &overlay) override
 	{
 		if (!show_)
 			return false;
+		if (overlay.texture != nullptr && !copy(pipe, shown, width, height))
+			return false;
+		pipe_resource &picture = overlay.texture != nullptr ? *back_ : shown;
+		overlay.draw(pipe, picture);
 		pipe_box box{};
 		u_box_2d(0, 0, static_cast<int>(width), static_cast<int>(height), &box);
 		pipe_transfer *mapping{};
@@ -81,7 +85,37 @@ public:
 	}
 
 private:
+	/* As the console's window, so that something can be drawn over it. */
+	bool copy(pipe_context &pipe, pipe_resource &picture, unsigned width, unsigned height)
+	{
+		if (back_ == nullptr || back_->width0 != width || back_->height0 != height) {
+			pipe_resource wanted{};
+			wanted.target = PIPE_TEXTURE_2D;
+			wanted.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+			wanted.width0 = width;
+			wanted.height0 = static_cast<std::uint16_t>(height);
+			wanted.depth0 = wanted.array_size = 1;
+			wanted.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+			back_ = {pipe.screen->resource_create(pipe.screen, &wanted),
+				[](pipe_resource *old) { pipe_resource_reference(&old, nullptr); }};
+			if (back_ == nullptr)
+				return false;
+		}
+		pipe_blit_info info{};
+		info.mask = PIPE_MASK_RGBA;
+		info.src.resource = &picture;
+		info.src.format = picture.format;
+		u_box_2d(0, 0, static_cast<int>(width), static_cast<int>(height), &info.src.box);
+		info.dst.resource = back_.get();
+		info.dst.format = back_->format;
+		info.dst.box = info.src.box;
+		info.filter = PIPE_TEX_FILTER_NEAREST;
+		pipe.blit(&pipe, &info);
+		return true;
+	}
+
 	ShowPicture show_;
+	Texture back_;
 	std::vector<std::byte> pixels_;
 	Refreshes refreshes_;
 };

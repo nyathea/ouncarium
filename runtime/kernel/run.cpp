@@ -141,6 +141,7 @@ const Import imports[] = {
 	SERVICE(ounce_lend_done),
 	SERVICE(ounce_lend_next),
 	SERVICE(ounce_lender),
+	SERVICE(ounce_memory_is),
 	SERVICE(ounce_monotonic_ns),
 	SERVICE(ounce_nonblocking),
 	SERVICE(ounce_open),

@@ -6,6 +6,8 @@
 #include "runtime/venus/door.hpp"
 #include "runtime/venus/receiver.hpp"
 
+#include "uml_ounce_host.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -144,6 +146,8 @@ public:
 	void reset() override;
 	bool cover(const Picture &picture) override;
 	bool uncover() override;
+	void set_overlay(const Picture *picture, float size) override;
+	void update_overlay() override;
 	std::uint64_t pictures() const noexcept override
 	{
 		return pictures_.load(std::memory_order_relaxed);
@@ -151,6 +155,9 @@ public:
 
 private:
 	bool put_on_screen();
+	/* A texture for the program's own pictures, with this one in it. */
+	bool upload(Texture &texture, const Picture &picture);
+	void take_overlay();
 	/* On the thread of the guest's requests. */
 	venus::Block *lend(std::uint32_t resource);
 	[[nodiscard]] bool can_lend() const;
@@ -191,6 +198,17 @@ private:
 	std::atomic<std::uint64_t> pictures_{0};
 	Texture cover_;
 	bool covered_{};
+	Overlay overlay_;
+	/* The next one, until a picture takes it along. Its own mutex is never held for long. */
+	struct {
+		std::mutex mutex;
+		std::vector<std::byte> pixels;
+		Picture picture;
+		float size{};
+	} next_overlay_;
+	std::atomic<bool> has_next_overlay_{false};
+	/* When a picture of the guest's went on the screen last. */
+	std::atomic<unsigned long long> shown_at_{0};
 	bool told_{};
 };
 
@@ -522,6 +540,8 @@ bool Virgl::transfer(std::uint32_t context, const Transfer &transfer)
 
 bool Virgl::put_on_screen()
 {
+	shown_at_.store(ounce_monotonic_ns(), std::memory_order_relaxed);
+	take_overlay();
 	std::vector<Composer::Piece> pieces;
 	for (const auto &layer : shown_.layers)
 		/* It may be gone by now, when this is not the first time. */
@@ -542,10 +562,10 @@ bool Virgl::put_on_screen()
 		    layer.blend != Layer::Blend::coverage)
 			return window_->show(pipe, *texture,
 				std::min<unsigned>(shown_.width, texture->width0),
-				std::min<unsigned>(shown_.height, texture->height0));
+				std::min<unsigned>(shown_.height, texture->height0), overlay_);
 	}
 	auto *const picture = composer_.draw(pieces, shown_.width, shown_.height);
-	return picture != nullptr && window_->show(pipe, *picture, shown_.width, shown_.height);
+	return picture != nullptr && window_->show(pipe, *picture, shown_.width, shown_.height, overlay_);
 }
 
 bool Virgl::show(std::span<const Layer> layers, unsigned width, unsigned height)
@@ -576,13 +596,10 @@ std::unique_lock<std::mutex> Virgl::lock_soon()
 	return lock;
 }
 
-bool Virgl::cover(const Picture &picture)
+bool Virgl::upload(Texture &texture, const Picture &picture)
 {
-	const auto lock = lock_soon();
-	if (!lock.owns_lock())
-		return false;
-	if (cover_ == nullptr || cover_->width0 != picture.width ||
-	    cover_->height0 != picture.height) {
+	if (texture == nullptr || texture->width0 != picture.width ||
+	    texture->height0 != picture.height) {
 		pipe_resource wanted{};
 		wanted.target = PIPE_TEXTURE_2D;
 		wanted.format = PIPE_FORMAT_R8G8B8A8_UNORM;
@@ -591,19 +608,27 @@ bool Virgl::cover(const Picture &picture)
 		wanted.depth0 = wanted.array_size = 1;
 		wanted.usage = PIPE_USAGE_DEFAULT;
 		wanted.bind = PIPE_BIND_SAMPLER_VIEW;
-		cover_ = {screen_->resource_create(screen_.get(), &wanted), [](pipe_resource *old) {
+		texture = {screen_->resource_create(screen_.get(), &wanted), [](pipe_resource *old) {
 			pipe_resource_reference(&old, nullptr);
 		}};
-		if (cover_ == nullptr)
+		if (texture == nullptr)
 			return false;
 	}
-	covered_ = true;
 	auto &pipe = use(*own_).pipe();
 	pipe_box box{};
 	u_box_2d(0, 0, static_cast<int>(picture.width), static_cast<int>(picture.height), &box);
-	pipe.texture_subdata(&pipe, cover_.get(), 0, PIPE_MAP_WRITE, &box, picture.pixels,
+	pipe.texture_subdata(&pipe, texture.get(), 0, PIPE_MAP_WRITE, &box, picture.pixels,
 		static_cast<unsigned>(picture.stride), 0);
-	return window_->show(pipe, *cover_, picture.width, picture.height);
+	return true;
+}
+
+bool Virgl::cover(const Picture &picture)
+{
+	const auto lock = lock_soon();
+	if (!lock.owns_lock() || !upload(cover_, picture))
+		return false;
+	covered_ = true;
+	return window_->show(use(*own_).pipe(), *cover_, picture.width, picture.height, {});
 }
 
 bool Virgl::uncover()
@@ -614,6 +639,46 @@ bool Virgl::uncover()
 	if (std::exchange(covered_, false))
 		(void)put_on_screen();
 	return true;
+}
+
+void Virgl::set_overlay(const Picture *picture, float size)
+{
+	const std::lock_guard lock{next_overlay_.mutex};
+	next_overlay_.pixels.clear();
+	next_overlay_.picture = {};
+	if (picture != nullptr) {
+		next_overlay_.pixels.assign(picture->pixels, picture->pixels + picture->stride * picture->height);
+		next_overlay_.picture = *picture;
+		next_overlay_.size = size;
+	}
+	has_next_overlay_.store(true, std::memory_order_release);
+}
+
+void Virgl::take_overlay()
+{
+	if (!has_next_overlay_.load(std::memory_order_acquire))
+		return;
+	const std::lock_guard lock{next_overlay_.mutex};
+	has_next_overlay_.store(false, std::memory_order_relaxed);
+	auto &next = next_overlay_.picture;
+	next.pixels = next_overlay_.pixels.data();
+	if (next.height == 0 || !upload(overlay_.texture, next))
+		overlay_ = {};
+	else
+		overlay_.size = next_overlay_.size;
+	next_overlay_.pixels = {};
+}
+
+void Virgl::update_overlay()
+{
+	/* So long the guest's own next picture may take. */
+	constexpr unsigned long long soon = 100'000'000;
+	if (!has_next_overlay_.load(std::memory_order_acquire) ||
+	    ounce_monotonic_ns() - shown_at_.load(std::memory_order_relaxed) < soon)
+		return;
+	if (const std::unique_lock lock{mutex_, std::try_to_lock};
+	    lock.owns_lock() && !covered_ && !shown_.layers.empty())
+		(void)put_on_screen();
 }
 
 std::unique_ptr<Work> Virgl::start()

@@ -284,6 +284,13 @@ bool in_use() noexcept
 	return !all.used.empty();
 }
 
+std::size_t lent() noexcept
+{
+	State &all = state();
+	const std::lock_guard lock{all.mutex};
+	return all.lent;
+}
+
 std::string describe()
 {
 	State &all = state();

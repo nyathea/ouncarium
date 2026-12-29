@@ -41,13 +41,24 @@ void destroy_screen(pipe_screen *screen);
 /* The driver's vkGetInstanceProcAddr, once there is a screen; null without Vulkan. */
 [[nodiscard]] void *vulkan_driver();
 
+using Texture = std::shared_ptr<pipe_resource>;
+
+/* What goes over the guest's pictures, and how large. */
+struct Overlay final {
+	Texture texture;
+	float size{1};
+
+	/* Blends it over a picture for the screen. */
+	void draw(pipe_context &pipe, pipe_resource &picture) const;
+};
+
 /* Where the picture goes. */
 class Window {
 public:
 	virtual ~Window() = default;
-	/* False when that is not possible. */
+	/* False when that is not possible. The picture itself stays as it is. */
 	virtual bool show(pipe_context &pipe, pipe_resource &picture, unsigned width,
-		unsigned height) = 0;
+		unsigned height, const Overlay &overlay) = 0;
 };
 [[nodiscard]] std::unique_ptr<Window> create_window(pipe_screen &screen, ShowPicture show);
 
@@ -71,8 +82,6 @@ private:
 	std::vector<Piece> pieces_;
 	std::uint64_t bytes_{};
 };
-
-using Texture = std::shared_ptr<pipe_resource>;
 
 class Planes;
 

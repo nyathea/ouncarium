@@ -244,7 +244,11 @@ them.
   or leaves is lost.
 - **Battery** (`battery.cpp`): the charge that the console's own menu shows.
 - **The menu** (`menu.cpp`) is text for the same terminal that shows Linux's log. It looks like GRUB, and Android starts after
-  5 s without a button. Clocks and CPU cores are kept in `settings.txt`.
+  5 s without a button. Clocks, CPU cores and the overlay are kept in `settings.txt`.
+- **The performance overlay** (`apps/boot/overlay.cpp`, X while Android runs) measures once a second. `runtime/terminal/meters.cpp`
+  draws the numbers, and the GPU blends them over each finished picture (`Overlay::draw()`), so Android knows nothing of it.
+  Linux says itself how much RAM it has left (`os-Ounce/memory.c`). While nothing moves, the last picture is shown again for
+  new numbers; that does not count as one of the FPS.
 
 ## Memory
 

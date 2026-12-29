@@ -77,7 +77,7 @@ public:
 	~Television() override { pipe_resource_reference(&back_, nullptr); }
 
 	bool show(pipe_context &pipe, pipe_resource &picture, unsigned width,
-		unsigned height) override
+		unsigned height, const Overlay &overlay) override
 	{
 		if (lost_ || (back_ == nullptr && !open()))
 			return false;
@@ -93,6 +93,7 @@ public:
 		info.filter = width == back_->width0 && height == back_->height0 ?
 			PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
 		pipe.blit(&pipe, &info);
+		overlay.draw(pipe, *back_);
 		pipe.flush_resource(&pipe, back_);
 		pipe.flush(&pipe, nullptr, PIPE_FLUSH_END_OF_FRAME);
 		screen_.flush_frontbuffer(&screen_, &pipe, back_, 0, 0, nullptr, 0, nullptr);

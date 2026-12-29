@@ -10,6 +10,9 @@
 
 namespace ouncarium {
 
+/* A character's 32 rows of 16 dots, whose leftmost one is the highest bit. */
+[[nodiscard]] const std::uint16_t *glyph_rows(char32_t character);
+
 /* A picture of a terminal, with a line of help below. It draws
  * what has changed only. Pixels are 0xAABBGGRR. */
 class Screen final {
