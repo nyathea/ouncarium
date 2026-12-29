@@ -24,6 +24,8 @@ void stop() noexcept;
 /* Asks Linux, and waits, until take() has `bytes`: in one block, or in pieces. Never with a lock
  * held that a thread of the guest's could want. False when Linux has not that much. */
 [[nodiscard]] bool prepare(std::size_t bytes, bool one_block);
+/* Asks for one block as well, but does not wait: take() may have it later. */
+void expect(std::size_t bytes) noexcept;
 /* Of what is lent already, at a multiple of 64 KiB; null without a block of that size. What is in
  * it is old. Neither this nor give() waits. */
 [[nodiscard]] std::byte *take(std::size_t bytes) noexcept;

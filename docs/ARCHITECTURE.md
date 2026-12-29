@@ -23,7 +23,7 @@ suits a desktop, but Android's zygote does not fit in it.
 | Fact | Consequence |
 | --- | --- |
 | A system call outside the host game's rights ends the process | `tools/check_svc.py` looks through each build for them |
-| `svcMapPhysicalMemory` is not usable | All memory is heap. A page of guest RAM has one address in the program |
+| `svcMapPhysicalMemory` works with Ocarina of Time's rights, but not with Mario Kart World's. It takes from the same 9 GiB as the heap | All memory is heap. A page of guest RAM has one address in the program |
 | Executable memory comes only from kaiHEN's RO, never writable and executable at once | The JIT writes to a buffer and asks for each piece of code to be published |
 | Programs cannot read the CPU's ID registers | A fixed table of features, `host/port/host_cpu.cpp` |
 | Programs read `CNTPCT_EL0` only | The engine and the guest's vDSO make the virtual counter from it |
@@ -32,10 +32,11 @@ suits a desktop, but Android's zygote does not fit in it.
 | The kernel maps blocks of 2 MiB only when address and memory are equally far into one | `host/horizon/code_address.hpp` picks such addresses. A read anywhere in RAM then takes about as long as the memory itself |
 | Six cores and about 9 GiB of heap for an application | Six guest CPUs, and all RAM for Android but 1,500 MiB |
 
-Two of these rows are in doubt. The signed rights of Ocarina of Time have `svcMapPhysicalMemory` (the row is from Mario Kart World),
-and kaiHEN's loader passes a fault on to the program. "Check what the console allows" among the options tries both
-(`apps/boot/console_check.cpp`), asks how much memory the system's menus use, and saves the signed rights of the system's programs for
-`tools/rights.py`: with them kaiHEN could start a plugin that lives in other memory.
+"Check what the console allows" among the options (`apps/boot/console_check.cpp`) tried some of this on firmware 23.0.1. Memory on
+request works: 4 KiB in 15 us, 2 MiB in 134 us, back in under 10 us. kaiHEN's loader passes a fault on to the program, but the
+program still ended at the first one; why is not known. The system does not tell how much memory its menus use (`pm:info`, 0x615). The
+check also saves the signed rights of the system's programs for `tools/rights.py`. The web browser's have cores 0 to 7 and the menus'
+memory, so a plugin that kaiHEN starts with them would live there. That is not tried.
 
 `TPIDR_EL0` is free for the program. Clang finds thread-local variables through it, while libounce keeps its
 thread pointer elsewhere, so each thread copies the pointer when it starts (`host/horizon/host.cpp`).
@@ -204,7 +205,9 @@ more, and gives them back later. `tools/build-mesa.sh` renames the driver's `mal
 
 Android's ordinary windows borrow too, but only when the heap has less than 512 MiB left or no block that is large enough
 (`find_room()`). The heap is for what cannot be borrowed: a game took 300 MiB of it for the engine, the driver's small
-blocks and its own code, and the video decoder needs some too. What nobody took for 10 s goes back to Android, except
+blocks and its own code, and the video decoder needs some too. Linux can take seconds to clear a block while it writes much to
+the disk, so pictures do not wait for it: the heap helps out until the block is there (`lending::expect()`), as long as it has
+240 MiB. A running program's blocks stay with the GPU up to 64 MiB. What nobody took for 60 s goes back to Android, except
 one block for the next picture (`settle()`). A window of 1920x1080 needs 8.4 MiB in one piece. Without that, apps ended because they got no picture.
 A new Vulkan device needs 32 MiB in one piece and finds it in the same way.
 What a program still had when Android ended it is given back at once; its instance goes after its last device (`door.cpp`).

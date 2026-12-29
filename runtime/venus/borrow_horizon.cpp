@@ -26,11 +26,25 @@ thread_local bool borrowing;
  * the video decoder, the engine, the code of apps, and everything small. One game took 300 MiB
  * for that. */
 constexpr std::size_t little = std::size_t{512} << 20, enough = little + (std::size_t{128} << 20);
+/* Down to this the heap helps out until Linux has cleared some, which takes seconds while it
+ * writes much to the disk. Only then do pictures wait for it. */
+constexpr std::size_t helping = std::size_t{224} << 20;
 /* The driver puts what is smaller than half of this in blocks of this size, and a larger picture
  * in one of its own. */
 constexpr std::size_t usual_block = std::size_t{16} << 20;
-/* find_room() found none in the heap, and Linux had some. */
+/* find_room() found little in the heap. */
 std::atomic<bool> heap_is_short;
+/* But what the driver wants next is there. */
+std::atomic<bool> heap_helps;
+
+/* A block from Linux for the driver. */
+bool get_block(std::size_t bytes)
+{
+	if (!heap_helps.load(std::memory_order_relaxed))
+		return lending::prepare(bytes, true);
+	lending::expect(bytes);
+	return true;
+}
 
 /* Memory for which the kernel did not turn the CPU's cache off. That is right for memory which
  * only the GPU sees, once nothing of it is in the cache. */
@@ -94,34 +108,36 @@ void find_room(std::size_t bytes) noexcept
 	const u64 now = armGetSystemTick();
 	if (bytes < large && now - asked.load(std::memory_order_relaxed) < armGetSystemTickFreq() / 10) {
 		if (was_short)
-			(void)lending::prepare(block, true);
+			(void)get_block(block);
 		return;
 	}
 	asked.store(now, std::memory_order_relaxed);
 	const std::size_t free = heapGetFreeSize();
-	bool has_block = true;
-	if (free >= (was_short ? enough : little)) {
+	const bool has_much = free >= (was_short ? enough : little);
+	bool has_block = false;
+	if (has_much || free >= helping + block) {
 		/* It can be free in small pieces only. Without the line of assembly the compiler leaves
 		 * both calls out, and says that there is a block. */
 		void *const piece = std::malloc(block + alignment);
 		asm volatile("" : : "r"(piece) : "memory");
 		has_block = piece != nullptr;
 		std::free(piece);
-		if (has_block) {
-			if (was_short) {
-				heap_is_short.store(false, std::memory_order_relaxed);
-				lending::return_all();
-			}
-			return;
-		}
 	}
-	if (!can_borrow_visible() || !lending::prepare(block, true))
+	if (has_much && has_block) {
+		if (was_short) {
+			heap_is_short.store(false, std::memory_order_relaxed);
+			lending::return_all();
+		}
+		return;
+	}
+	heap_helps.store(has_block, std::memory_order_relaxed);
+	if (!can_borrow_visible() || !get_block(block))
 		return;
 	heap_is_short.store(true, std::memory_order_relaxed);
 	static std::atomic<unsigned> said;
 	if (!was_short && said.fetch_add(1, std::memory_order_relaxed) < 8)
 		(void)std::fprintf(stderr, "lending: the heap has %zu MiB left%s; large pictures come from "
-			"Linux's RAM now\n", free >> 20, has_block ? "" : ", but no large block");
+			"Linux's RAM now\n", free >> 20, has_block || !has_much ? "" : ", but no large block");
 }
 
 Borrowing::Borrowing() noexcept

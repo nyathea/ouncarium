@@ -15,12 +15,16 @@ namespace ouncarium::lending {
 namespace {
 
 constexpr std::size_t grain = std::size_t{64} << 10;
-/* What a running program gives back stays here up to this: it often wants the same again. */
-constexpr std::size_t kept_while_used = std::size_t{64} << 20;
-/* Until settle() finds that nobody took any for so long. Then one block of the size that the
- * driver usually asks for stays. */
-constexpr unsigned long long idle_ns = 10'000'000'000;
+/* What the driver usually asks for. */
 constexpr std::size_t usual_block = std::size_t{16} << 20;
+/* A running program often wants what it gave back again, and Linux may take seconds to clear as
+ * much once more. So of blocks of the usual size this much stays, once there is so much more than
+ * that. */
+constexpr std::size_t kept_while_used = std::size_t{64} << 20, too_much = std::size_t{32} << 20;
+/* Until settle() finds that nobody took any for so long. Then one block stays. */
+constexpr unsigned long long idle_ns = 60'000'000'000;
+/* Who asks again so soon is loading, and wants more. */
+constexpr unsigned long long loading_ns = 2'000'000'000;
 constexpr auto longest_wait = std::chrono::seconds{3};
 /* After Linux had none. */
 constexpr unsigned long long pause_ns = 1'000'000'000;
@@ -35,12 +39,12 @@ struct State final {
 	std::deque<ounce_loan> requests;
 	/* Requests that Linux has not answered. */
 	unsigned open{};
-	unsigned long long refused_at{}, taken_at{};
+	unsigned long long refused_at{}, taken_at{}, asked_at{};
 	std::size_t most_kept{};
 	/* By their distance from the start of RAM: where each begins, and its size. */
 	std::map<std::size_t, std::size_t> free, used;
 	std::size_t lent{}, most_lent{}, free_bytes{};
-	unsigned loans{}, refusals{};
+	unsigned loans{}, refusals{}, waits{};
 	double longest{}, sum{};
 };
 
@@ -77,21 +81,30 @@ void add_free(State &all, std::size_t start, std::size_t bytes)
 		}
 }
 
-constexpr std::size_t none = ~std::size_t{0};
+/* What is free in blocks of the usual size. */
+std::size_t in_blocks(const State &all)
+{
+	std::size_t sum = 0;
+	for (const auto &[start, bytes] : all.free)
+		sum += bytes / usual_block * usual_block;
+	return sum;
+}
 
-/* Gives Linux whole pieces back until no more than `keep` bytes are free, and nothing of the
- * free block that begins at `not_this`. */
-void trim(State &all, std::size_t keep, std::size_t not_this = none)
+/* Gives Linux whole pieces back, but for blocks of the usual size up to `keep` bytes. What is free
+ * in smaller parts between used memory goes back only with `parts`. */
+void trim(State &all, std::size_t keep, bool parts)
 {
 	bool any = false;
-	for (auto entry = all.free.begin(); entry != all.free.end() && all.free_bytes > keep;) {
+	for (auto entry = all.free.begin(); entry != all.free.end();) {
 		const auto [start, bytes] = *entry;
-		const std::size_t first = up(start, piece), end = (start + bytes) / piece * piece;
-		if (first >= end || start == not_this) {
+		const std::size_t stays = std::min(bytes / usual_block * usual_block, keep);
+		const std::size_t first = up(start + stays, piece), end = (start + bytes) / piece * piece;
+		keep -= stays;
+		if (first >= end || (bytes < usual_block && !parts)) {
 			++entry;
 			continue;
 		}
-		const std::size_t back = std::min(end - first, up(all.free_bytes - keep, piece));
+		const std::size_t back = end - first;
 		entry = all.free.erase(entry);
 		all.free_bytes -= back;
 		all.lent -= back;
@@ -106,10 +119,19 @@ void trim(State &all, std::size_t keep, std::size_t not_this = none)
 		wake_linux(all);
 }
 
-/* Asks for more than `bytes`: a program that loads wants the next soon. */
+bool may_ask(const State &all, std::size_t bytes)
+{
+	return all.open == 0 && !all.stopped && all.interrupt[1] >= 0 && bytes <= all.area &&
+		(all.refused_at == 0 || ounce_monotonic_ns() - all.refused_at >= pause_ns);
+}
+
 void ask(State &all, std::size_t bytes, std::size_t least)
 {
-	const std::size_t more = std::clamp(all.lent / 2 / piece * piece, 4 * piece, 16 * piece);
+	const auto now = ounce_monotonic_ns();
+	const bool is_loading = all.asked_at != 0 && now - all.asked_at < loading_ns;
+	const std::size_t more = !is_loading ? 0 :
+		std::clamp(all.lent / 2 / piece * piece, 4 * piece, 16 * piece);
+	all.asked_at = now;
 	all.requests.push_back({.start = 0, .bytes = std::max(more, bytes), .least = least,
 		.back = 0});
 	++all.open;
@@ -173,9 +195,20 @@ bool prepare(std::size_t bytes, bool one_block)
 		}
 	}
 	const double time = static_cast<double>(ounce_monotonic_ns() - start) / 1e6;
+	all.waits += time >= 1 ? 1 : 0;
 	all.longest = std::max(all.longest, time);
 	all.sum += time;
 	return true;
+}
+
+void expect(std::size_t bytes) noexcept
+{
+	State &all = state();
+	bytes = up(bytes, piece);
+	const std::lock_guard lock{all.mutex};
+	all.most_kept = kept_while_used;
+	if (!has(all, bytes, true) && may_ask(all, bytes))
+		ask(all, bytes, bytes);
 }
 
 std::byte *take(std::size_t bytes) noexcept
@@ -199,10 +232,7 @@ std::byte *take(std::size_t bytes) noexcept
 	all.used.emplace(start, bytes);
 	/* The last block of the usual size is gone. Linux may take seconds to clear the next while
 	 * it writes much to the disk, so it begins now, and not when a picture waits for it. */
-	if (all.most_kept != 0 && all.open == 0 && !all.stopped && all.interrupt[1] >= 0 &&
-	    all.lent + usual_block <= all.area &&
-	    (all.refused_at == 0 || ounce_monotonic_ns() - all.refused_at >= pause_ns) &&
-	    !has(all, usual_block, true))
+	if (all.most_kept != 0 && may_ask(all, all.lent + usual_block) && !has(all, usual_block, true))
 		ask(all, usual_block, usual_block);
 	return all.ram.data() + start;
 }
@@ -220,7 +250,10 @@ bool give(void *memory) noexcept
 	const std::size_t bytes = entry->second;
 	all.used.erase(entry);
 	add_free(all, static_cast<std::size_t>(distance), bytes);
-	trim(all, all.most_kept);
+	if (all.most_kept == 0)
+		trim(all, 0, true);
+	else if (in_blocks(all) > all.most_kept + too_much)
+		trim(all, all.most_kept, false);
 	return true;
 }
 
@@ -252,29 +285,16 @@ void return_all() noexcept
 	State &all = state();
 	const std::lock_guard lock{all.mutex};
 	all.most_kept = 0;
-	trim(all, 0);
+	trim(all, 0, true);
 }
 
 void settle() noexcept
 {
 	State &all = state();
 	const std::lock_guard lock{all.mutex};
-	if (all.free_bytes <= usual_block || all.open != 0 ||
-	    ounce_monotonic_ns() - all.taken_at < idle_ns)
-		return;
-	/* The smallest block that is large enough. */
-	auto best = all.free.end();
-	for (auto entry = all.free.begin(); entry != all.free.end(); ++entry)
-		if (entry->second >= usual_block + piece &&
-		    (best == all.free.end() || entry->second < best->second))
-			best = entry;
-	if (best == all.free.end()) {
-		trim(all, usual_block);
-		return;
-	}
-	trim(all, 0, best->first);
-	/* That one stays as it was, and what is left of the others is not a whole piece. */
-	trim(all, all.free_bytes - best->second + usual_block);
+	if (all.free_bytes > usual_block && all.open == 0 &&
+	    ounce_monotonic_ns() - all.taken_at >= idle_ns)
+		trim(all, usual_block, true);
 }
 
 bool in_use() noexcept
@@ -300,9 +320,9 @@ std::string describe()
 	char text[220];
 	(void)std::snprintf(text, sizeof(text),
 		"lending: %zu MiB of Linux's RAM are with the GPU, %zu of them free; %zu at the most, "
-		"%u loans, %u refused, waited %.0f ms in all, %.0f at the longest",
+		"%u loans, %u refused, waited %u times, %.0f ms in all, %.0f at the longest",
 		all.lent >> 20, all.free_bytes >> 20, all.most_lent >> 20, all.loans, all.refusals,
-		all.sum, all.longest);
+		all.waits, all.sum, all.longest);
 	return text;
 }
 
