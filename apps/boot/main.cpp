@@ -8,6 +8,7 @@
 #include "battery.hpp"
 #include "clocks.hpp"
 #include "disk.hpp"
+#include "menu.hpp"
 #include "display.hpp"
 #include "host/horizon/kernel_files.hpp"
 #include "internet.hpp"
@@ -81,11 +82,11 @@ namespace {
 /* From CMakeLists.txt. */
 constexpr const char *version = OUNCARIUM_VERSION;
 constexpr const char *directory = "sdmc:/switch/ouncarium";
+constexpr const char *settings_file = "sdmc:/switch/ouncarium/settings.txt";
 /* Its name before version 51. */
 constexpr const char *old_directory = "sdmc:/switch/ouncedroid";
 /* What AndroidDownload puts together, and the disk that Android writes to. */
 constexpr const char *android_directory = "sdmc:/switch/ouncarium/android";
-constexpr const char *android_system = "sdmc:/switch/ouncarium/android/system.img";
 constexpr const char *android_options = "sdmc:/switch/ouncarium/android/options.txt";
 /* Which of its programs are turned off, and what it was told of that last. */
 constexpr const char *android_programs = "sdmc:/switch/ouncarium/android/off.txt";
@@ -118,6 +119,8 @@ constexpr std::uint64_t gibibyte = std::uint64_t{1} << 30;
 constexpr unsigned usual_disk = 8;
 constexpr unsigned disk_sizes[] = {8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256};
 constexpr unsigned swap_sizes[] = {0, 1, 2, 4, 6, 8};
+/* Until Android starts by itself, in seconds. */
+constexpr unsigned countdown = 5;
 /* What the kernel prints when Android is up. */
 constexpr std::string_view android_is_up = "(sys.boot_completed=1)";
 /* Where Android listens for a PC, and the console for Android. */
@@ -132,21 +135,16 @@ unsigned all_cpus()
 	return static_cast<unsigned>(std::clamp(ounce_cpu_count(), 1, ouncarium::most_cpus));
 }
 
-/* What a button starts. */
+/* What can be started. */
 struct Choice final {
-	u64 button;
-	const char *key;
 	const char *description;
 	const char *log;
 	bool android;
 	/* The kernel's options. */
 	std::vector<std::string> arguments;
 };
-
-const Choice choices[] = {
-	{HidNpadButton_R, "R", "start Android", "linux-android.txt", true, {"logcat=I"}},
-	{HidNpadButton_ZR, "ZR", "test the graphics and the videos", "linux-graphics.txt", false, {}},
-};
+const Choice start_android{"start Android", "linux-android.txt", true, {"logcat=I"}};
+const Choice test_hardware{"test the graphics and the videos", "linux-graphics.txt", false, {}};
 
 /* The kernel aligns its first stack by the image's address, and the heap has
  * large blocks of this alignment only (host/horizon/executable_memory.cpp). */
@@ -154,7 +152,7 @@ constexpr std::size_t alignment = 0x10000;
 
 Display display;
 Clocks clocks{Speed::megahertz};
-/* The menu's choice. */
+/* Together with guest_cpus, what the menu remembers in the file of settings. */
 bool fast_clocks = true;
 
 /* A copy on the SD card of what is on the screen. */
@@ -605,11 +603,6 @@ u64 wait_for(u64 buttons)
 	return 0;
 }
 
-bool can_start(const Choice &choice)
-{
-	return !choice.android || (has_disk(android_system) && has_disk(android_options));
-}
-
 bool takes_apps()
 {
 	return has_disk(android_apps);
@@ -637,128 +630,161 @@ std::string size_of(std::uint64_t disk)
 	return std::to_string(disk / gibibyte) + " GB";
 }
 
-void show_menu(const AndroidFiles &files)
+void load_settings()
 {
-	std::string text = "\x1b[H\x1b[J\x1b[1mOuncarium, version " + std::string{version} + "\x1b[m\n\n";
-	const auto line = [&text](std::string_view key, const std::string &what) {
-		text += "  ";
-		text += key;
-		text.append(key.size() < 5 ? 6 - key.size() : 1, ' ');
-		text += what + "\n";
-	};
-	const auto setting = [](const std::string &what, const std::string &value, const char *more = "") {
-		return what + ": \x1b[1m" + value + "\x1b[m" + more;
-	};
-	for (const Choice &choice : choices)
-		if (can_start(choice))
-			line(choice.key, choice.description);
-	if (files.missing_bytes != 0)
-		line("A", (files.system ? "get faster code for Android from GitHub, " :
-			"get Android from GitHub, ") + gigabytes(files.missing_bytes));
-	text += "\n";
-	const auto disk = disk_bytes(android_data), swap = disk_bytes(android_swap);
-	line("Y", setting("Android's disk", disk == 0 ? size_of(usual_disk * gibibyte) : size_of(disk),
-		disk == 0 ? ", made at the first start" : ""));
-	line("X", setting("swap on the SD card", swap == 0 ? "off" : size_of(swap)));
-	line("ZL", setting("higher clocks for the CPU and the RAM", fast_clocks ? "on" : "off",
-		fast_clocks ? " (only with a charger or in the dock; warmer)" : ""));
-	if (all_cpus() > few_cpus)
-		line("Down", setting("CPU cores for Android", std::to_string(guest_cpus),
-			(" of " + std::to_string(all_cpus())).c_str()));
-	if (files.system)
-		line("Up", setting("let a PC on your network install apps in Android", takes_apps() ? "on" : "off"));
-	line("+", "leave");
-	text += "\n";
-	if (files.system && takes_apps()) {
-		const std::string own = open_internet() ? own_address() : std::string{};
-		text += own.empty() ? "The console is not connected to a network now.\n\n" :
-			"When Android is up, on the PC: adb connect " + own +
-			"\nAndroid asks once whether it may. Then: adb install APP.apk\n\n";
+	std::ifstream file{settings_file};
+	for (std::string setting; file >> setting;) {
+		if (setting == "clocks=off")
+			fast_clocks = false;
+		else if (setting == "cpus=" + std::to_string(few_cpus))
+			guest_cpus = std::min(few_cpus, all_cpus());
 	}
-	display.write(text);
+}
+
+void save_settings()
+{
+	/* What is not in it is as it comes, so that all CPUs stay all of them. */
+	std::ofstream file{settings_file, std::ios::trunc};
+	file << "clocks=" << (fast_clocks ? "on" : "off") << "\ncpus=";
+	if (guest_cpus == all_cpus())
+		file << "all\n";
+	else
+		file << guest_cpus << "\n";
+}
+
+/* What the user did with a page of the menu. */
+enum class Answer { take, back, leave, closed };
+constexpr const char *move_keys = "Use the ▲ and ▼ keys or the stick to select which entry is highlighted.";
+
+void show(const Menu &menu)
+{
+	display.write(menu.draw(display.rows(), display.columns()));
+}
+
+/* While the menu has seconds left, they run; the first button or a push of the stick ends that. */
+Answer ask(Menu &menu)
+{
+	const u64 begin = armGetSystemTick(), second = armGetSystemTickFreq();
+	const unsigned seconds = menu.seconds.value_or(0);
+	for (;;) {
+		show(menu);
+		for (bool same = true; same;) {
+			if (!frame())
+				return Answer::closed;
+			const u64 down = display.pressed();
+			if (menu.seconds) {
+				const u64 passed = (armGetSystemTick() - begin) / second;
+				if (down != 0) {
+					menu.seconds.reset();
+					same = false;
+				} else if (passed >= seconds) {
+					return Answer::take;
+				} else if (seconds - passed != *menu.seconds) {
+					menu.seconds = static_cast<unsigned>(seconds - passed);
+					same = false;
+				}
+			}
+			const bool is_switch = menu.at < menu.entries.size() && menu.entries[menu.at].is_switch;
+			if ((down & HidNpadButton_A) != 0 || (is_switch && (down & (HidNpadButton_Left |
+					HidNpadButton_Right | HidNpadButton_StickLLeft | HidNpadButton_StickLRight)) != 0))
+				return Answer::take;
+			if ((down & HidNpadButton_B) != 0)
+				return Answer::back;
+			if ((down & HidNpadButton_Plus) != 0)
+				return Answer::leave;
+			/* The right stick is the log's. */
+			if ((down & (HidNpadButton_Up | HidNpadButton_StickLUp)) != 0 && menu.move(-1))
+				same = false;
+			if ((down & (HidNpadButton_Down | HidNpadButton_StickLDown)) != 0 && menu.move(1))
+				same = false;
+		}
+	}
+}
+
+/* Something to read. False when the system wants the program to end. */
+bool tell(const std::string &title, const std::string &text)
+{
+	Menu page{.title = title, .text = {text}, .keys = {"Press A to go on."}};
+	for (;;)
+		switch (ask(page)) {
+		case Answer::closed:
+			return false;
+		case Answer::take:
+		case Answer::back:
+			return true;
+		case Answer::leave:
+			break;
+		}
+}
+
+/* While something goes on that cannot be stopped. */
+void show_work(const std::string &title, const std::string &text)
+{
+	show({.title = title, .text = {text}});
+	(void)frame();
 }
 
 /* Lets the user choose a number of GB. Nothing when the user wants none of them. */
-std::optional<unsigned> choose_size(const std::string &title, const std::string &help,
+std::optional<unsigned> choose_size(const std::string &title, const std::vector<std::string> &text,
 	const std::vector<unsigned> &sizes, std::size_t at)
 {
-	for (;;) {
-		std::string text = "\x1b[H\x1b[J\x1b[1m" + title + "\x1b[m\n\n  ";
-		for (std::size_t index = 0; index < sizes.size(); ++index) {
-			const std::string size = sizes[index] == 0 ? "off" : std::to_string(sizes[index]) + " GB";
-			text += index == at ? "\x1b[7m " + size + " \x1b[m" : " " + size + " ";
-		}
-		text += "\n\n" + help + "\n\n  Left, Right  choose\n  A            take it\n  B            back\n\n"
-			"The SD card has " + gigabytes(free_bytes()) + " free.\n";
-		display.write(text);
-		const u64 pressed = wait_for(HidNpadButton_AnyLeft | HidNpadButton_AnyRight | HidNpadButton_A |
-			HidNpadButton_B);
-		if ((pressed & HidNpadButton_A) != 0)
-			return sizes[at];
-		if ((pressed & HidNpadButton_B) != 0 || pressed == 0)
-			return {};
-		if ((pressed & HidNpadButton_AnyRight) != 0)
-			at = std::min(at + 1, sizes.size() - 1);
-		else if (at > 0)
-			--at;
-	}
-}
-
-/* Says how something went that has no log. */
-void show_result(const std::string &trouble)
-{
-	if (trouble.empty())
-		return;
-	display.write("\nThat did not work: " + trouble + ".\nPress A to go on.\n");
-	(void)wait_for(HidNpadButton_A);
+	Menu page{.title = title, .text = text,
+		.keys = {move_keys, "Press A to take it or B to go back. The SD card has " +
+			gigabytes(free_bytes()) + " free."}, .at = at};
+	for (const unsigned size : sizes)
+		page.entries.push_back({size == 0 ? "Off" : std::to_string(size) + " GB"});
+	if (ask(page) != Answer::take)
+		return {};
+	return sizes[page.at];
 }
 
 void change_disk()
 {
+	const std::string title = "Android's disk";
 	const auto now = disk_bytes(android_data);
 	std::vector<unsigned> sizes;
 	for (const unsigned size : disk_sizes)
 		if (size * gibibyte > now && size * gibibyte - now + spare_room <= free_bytes())
 			sizes.push_back(size);
 	if (sizes.empty()) {
-		display.write("\x1b[H\x1b[JThe SD card has no room for a larger disk (" + gigabytes(free_bytes()) +
-			" free). Press A to go on.\n");
-		(void)wait_for(HidNpadButton_A);
+		(void)tell(title, "The SD card has no room for a larger disk (" + gigabytes(free_bytes()) + " free).");
 		return;
 	}
-	const auto wanted = choose_size(now == 0 ? "How large should Android's disk be?" :
-		"Android's disk has " + size_of(now) + ". How large should it be?",
-		now == 0 ? "The file takes all of that on the SD card at once. It can be made larger later, but not smaller." :
-		"What is on it stays. It cannot be made smaller again. Android's next start takes longer.",
-		sizes, 0);
+	const auto wanted = now == 0 ?
+		choose_size(title, {"How large should it be?", "The file takes all of that on the SD card at "
+			"once. It can be made larger later, but not smaller."}, sizes, 0) :
+		choose_size(title, {"It has " + size_of(now) + ". How large should it be?", "What is on it stays. "
+			"It cannot be made smaller again. Android's next start takes longer."}, sizes, 0);
 	if (!wanted)
 		return;
-	display.write("\nOne moment. Do not turn the console off.\n");
-	(void)frame();
-	show_result(now == 0 ? make_android_disk(android_data, *wanted * gibibyte) :
-		enlarge_android_disk(android_data, *wanted * gibibyte));
+	show_work(title, "One moment. Do not turn the console off.");
+	if (const auto trouble = now == 0 ? make_android_disk(android_data, *wanted * gibibyte) :
+			enlarge_android_disk(android_data, *wanted * gibibyte); !trouble.empty())
+		(void)tell(title, "That did not work: " + trouble + ".");
 }
 
 void change_swap()
 {
+	const std::string title = "Swap on the SD card";
 	const auto now = disk_bytes(android_swap) / gibibyte;
 	std::vector<unsigned> sizes;
 	for (const unsigned size : swap_sizes)
 		if (size <= now || (size - now) * gibibyte + spare_room <= free_bytes())
 			sizes.push_back(size);
 	const auto place = std::ranges::find(sizes, now);
-	const auto wanted = choose_size("How much of the SD card may Android use as memory?",
-		"When its RAM is full, Android moves what it has not used for long to the card. More apps stay open,\n"
-		"but coming back to them is slow, and writing wears the card. Android packs some of its\n"
-		"memory in the RAM already, and the card comes after that.",
+	const auto wanted = choose_size(title, {"How much of the SD card may Android use as memory?",
+		"When its RAM is full, Android moves what it has not used for long to the card. More apps stay open, "
+		"but coming back to them is slow, and writing wears the card. Android packs some of its "
+		"memory in the RAM already, and the card comes after that."},
 		sizes, place == sizes.end() ? 0 : static_cast<std::size_t>(place - sizes.begin()));
 	if (!wanted || *wanted == now)
 		return;
-	display.write("\nOne moment.\n");
-	(void)frame();
+	show_work(title, "One moment.");
 	(void)unlink(android_swap);
-	if (*wanted != 0)
-		show_result(make_swap_disk(android_swap, *wanted * gibibyte));
+	if (*wanted == 0)
+		return;
+	if (const auto trouble = make_swap_disk(android_swap, *wanted * gibibyte); !trouble.empty())
+		(void)tell(title, "That did not work: " + trouble + ".");
 }
 
 /* False when the system wants the program to end. */
@@ -767,8 +793,10 @@ bool download_android()
 	/* What the menu had to say so far is for the log of what is started later. */
 	Log log;
 	log.open(std::string{directory} + "/linux-download.txt");
-	display.write("\x1b[H\x1b[J\x1b[1mGetting Android from GitHub\x1b[m\n\n"
-		"Leave the console on. Press B to stop.\n\n");
+	Menu page{.title = "Getting Android from GitHub",
+		.text = {progress_bar(0, 60), "", "Connecting"},
+		.keys = {"Leave the console on. Press B to stop."}};
+	show(page);
 	bool open_program = true;
 	std::string result = "The console has no network.";
 	if (open_internet()) {
@@ -784,12 +812,14 @@ bool download_android()
 			const double passed = static_cast<double>(armGetSystemTick() - since) /
 				static_cast<double>(armGetSystemTickFreq());
 			if (passed >= 1) {
+				const double part = static_cast<double>(now.done) /
+					static_cast<double>(std::max<std::uint64_t>(now.all, 1));
 				char text[160];
-				std::snprintf(text, sizeof(text), "\r\x1b[K%3.0f%%, %.0f of %.0f MB, %.1f MB per second",
-					100.0 * static_cast<double>(now.done) / static_cast<double>(std::max<std::uint64_t>(now.all, 1)),
+				std::snprintf(text, sizeof(text), "%.0f%%, %.0f of %.0f MB, %.1f MB per second", 100 * part,
 					static_cast<double>(now.done) / 1e6, static_cast<double>(now.all) / 1e6,
 					static_cast<double>(now.done - before) / 1e6 / passed);
-				display.write(text);
+				page.text = {progress_bar(part, 60), "", text};
+				show(page);
 				before = now.done;
 				since = armGetSystemTick();
 			}
@@ -805,50 +835,141 @@ bool download_android()
 	}
 	log.add(result + "\n");
 	log.close();
-	if (open_program) {
-		display.write("\n\n" + result + "\nPress A to go on.\n");
-		open_program = wait_for(HidNpadButton_A) != 0;
+	return open_program && tell(page.title, result);
+}
+
+/* Returns what to start, if it is one of the options, and nothing otherwise. */
+const Choice *change_options(bool &open_program)
+{
+	enum class Option { clocks, cpus, disk, swap, apps, code, test, back };
+	std::size_t at = 0;
+	for (;;) {
+		const auto files = find_android_files();
+		Menu menu{.title = "Ouncarium options",
+			.keys = {move_keys, "Press A to change the selected option or B to go back."}, .at = at};
+		std::vector<Option> options;
+		const auto add = [&](Option option, Menu::Entry entry) {
+			options.push_back(option);
+			menu.entries.push_back(std::move(entry));
+		};
+		const auto disk = disk_bytes(android_data), swap = disk_bytes(android_swap);
+		add(Option::clocks, {"Higher clocks", fast_clocks ? "On" : "Off",
+			"With a charger or in the dock, the CPU and the RAM run faster while Android runs. The console "
+			"gets warmer. On battery nothing changes.", true});
+		if (all_cpus() > few_cpus)
+			add(Option::cpus, {"CPU cores for Android", std::to_string(guest_cpus) + " of " +
+				std::to_string(all_cpus()), "All of them are the fastest.", true});
+		add(Option::disk, {"Android's disk", disk == 0 ? size_of(usual_disk * gibibyte) : size_of(disk),
+			disk == 0 ? "It is made at the first start." : "It can be made larger."});
+		add(Option::swap, {"Swap on the SD card", swap == 0 ? "Off" : size_of(swap),
+			"More apps stay open when Android's RAM is full."});
+		if (files.system) {
+			std::string help = "A PC on your network may install apps with adb.";
+			if (takes_apps()) {
+				const std::string own = open_internet() ? own_address() : std::string{};
+				help = own.empty() ? "The console is not connected to a network now." :
+					"When Android is up, on the PC: adb connect " + own +
+					". Android asks once whether it may. Then: adb install APP.apk";
+			}
+			add(Option::apps, {"Apps from a PC", takes_apps() ? "On" : "Off", help, true});
+			if (!files.code)
+				add(Option::code, {"Get aot.bin from GitHub", gigabytes(files.missing_bytes),
+					"The code that makes Android fast. The one on the SD card is another one than "
+					"GitHub's, and is replaced."});
+		}
+		add(Option::test, {"Test the graphics and the video decoder", "",
+			"It takes a minute, and the program ends after it."});
+		add(Option::back, {"Back"});
+		menu.at = std::min(at, menu.entries.size() - 1);
+		const Answer answer = ask(menu);
+		at = menu.at;
+		open_program = answer != Answer::closed;
+		if (answer != Answer::take)
+			return nullptr;
+		switch (options[at]) {
+		case Option::clocks:
+			fast_clocks = !fast_clocks;
+			save_settings();
+			break;
+		case Option::cpus:
+			guest_cpus = guest_cpus == few_cpus ? all_cpus() : few_cpus;
+			save_settings();
+			break;
+		case Option::disk:
+			(void)mkdir(android_directory, 0777);
+			change_disk();
+			break;
+		case Option::swap:
+			(void)mkdir(android_directory, 0777);
+			change_swap();
+			break;
+		case Option::apps:
+			set_takes_apps(!takes_apps());
+			break;
+		case Option::code:
+			open_program = download_android();
+			if (!open_program)
+				return nullptr;
+			break;
+		case Option::test:
+			return &test_hardware;
+		case Option::back:
+			return nullptr;
+		}
 	}
-	return open_program;
 }
 
 /* Null when there is nothing to start. */
 const Choice *choose()
 {
-	for (;;) {
+	enum class What { android, download, options, leave };
+	/* A button that was held down from before means nothing here. */
+	show({.title = "Ouncarium version " + std::string{version}});
+	if (!frame())
+		return nullptr;
+	std::size_t at = 0;
+	for (bool first = true;; first = false) {
 		const auto files = find_android_files();
-		show_menu(files);
-		u64 buttons = HidNpadButton_Plus | HidNpadButton_ZL | HidNpadButton_X | HidNpadButton_Y;
-		if (files.missing_bytes != 0)
-			buttons |= HidNpadButton_A;
+		const bool whole = files.system && has_disk(android_code);
+		Menu menu{.title = "Ouncarium version " + std::string{version},
+			.keys = {move_keys, "Press A to start the selected entry or + to leave."}};
+		std::vector<What> list;
+		const auto add = [&](What what, std::string name) {
+			list.push_back(what);
+			menu.entries.push_back({std::move(name)});
+		};
 		if (files.system)
-			buttons |= HidNpadButton_Up;
-		if (all_cpus() > few_cpus)
-			buttons |= HidNpadButton_Down;
-		for (const Choice &choice : choices)
-			if (can_start(choice))
-				buttons |= choice.button;
-		const u64 pressed = wait_for(buttons);
-		for (const Choice &choice : choices)
-			if ((pressed & choice.button) != 0)
-				return &choice;
-		if (pressed == 0 || (pressed & HidNpadButton_Plus) != 0)
+			add(What::android, "Android");
+		if (!whole)
+			add(What::download, (files.system ? "Get the rest of Android from GitHub (" :
+				"Install Android from GitHub (") + gigabytes(files.missing_bytes) + ")");
+		add(What::options, "Options");
+		add(What::leave, "Return to the homebrew menu");
+		menu.at = std::min(at, menu.entries.size() - 1);
+		if (first && whole)
+			menu.seconds = countdown;
+		const Answer answer = ask(menu);
+		at = menu.at;
+		if (answer == Answer::closed || answer == Answer::leave)
 			return nullptr;
-		if ((pressed & HidNpadButton_A) != 0) {
+		if (answer != Answer::take)
+			continue;
+		switch (list[at]) {
+		case What::android:
+			return &start_android;
+		case What::download:
 			if (!download_android())
 				return nullptr;
-		} else if ((pressed & HidNpadButton_Y) != 0) {
-			(void)mkdir(android_directory, 0777);
-			change_disk();
-		} else if ((pressed & HidNpadButton_X) != 0) {
-			(void)mkdir(android_directory, 0777);
-			change_swap();
-		} else if ((pressed & HidNpadButton_Up) != 0) {
-			set_takes_apps(!takes_apps());
-		} else if ((pressed & HidNpadButton_Down) != 0) {
-			guest_cpus = guest_cpus == few_cpus ? all_cpus() : few_cpus;
-		} else if ((pressed & HidNpadButton_ZL) != 0) {
-			fast_clocks = !fast_clocks;
+			at = 0;
+			break;
+		case What::options: {
+			bool open_program = true;
+			if (const Choice *const chosen = change_options(open_program); chosen != nullptr || !open_program)
+				return chosen;
+			break;
+		}
+		case What::leave:
+			return nullptr;
 		}
 	}
 }
@@ -1252,9 +1373,10 @@ void run(const Choice &chosen)
 	const std::string path = std::string{directory} + "/" + chosen.log;
 	/* Android says too much to wait for the card each time. */
 	log_file.open(path, chosen.android ? 100ms : 0ms);
-	display.write("\x1b[H\x1b[J");
-	say("version %s, %s: %s, %u CPUs; heap %" PRIu64 " MiB free", version, chosen.key,
-		chosen.description, guest_cpus, heapGetFreeSize() >> 20);
+	/* With the cursor, which the menu hides. */
+	display.write("\x1b[?25h\x1b[m\x1b[H\x1b[J");
+	say("version %s: %s, %u CPUs; heap %" PRIu64 " MiB free", version, chosen.description, guest_cpus,
+		heapGetFreeSize() >> 20);
 	if (!chosen.android) {
 		test_graphics();
 		test_video();
@@ -1403,9 +1525,37 @@ void run(const Choice &chosen)
 			say("Android is ready for a PC: adb connect %s",
 				own.empty() ? "(the console has no network)" : own.c_str());
 		});
+	/* When memory gets short, the log has who has it, while it is so. */
+	u64 told_free = u64{160} << 20, told_shortage = 0;
+	std::uint32_t told_shortages = 0;
+	const auto watch_memory = [&] {
+		const u64 free = heapGetFreeSize();
+		least_free = std::min(least_free, free);
+		const auto shortages = ouncarium::memory_shortages.load(std::memory_order_relaxed);
+		const u64 now = armGetSystemTick();
+		const bool waits = shortages != told_shortages &&
+			now - told_shortage >= 2 * armGetSystemTickFreq();
+		if (free + (u64{24} << 20) > told_free && !waits)
+			return;
+		if (waits) {
+			told_shortages = shortages;
+			told_shortage = now;
+		}
+		told_free = std::min(told_free, free);
+		char heap[400];
+		ouncarium_describe_heap(heap, sizeof(heap));
+		log_file.add("memory gets short: " + std::to_string(free >> 20) + " MiB free" +
+			(waits ? ", and Android waits for some" : "") + "; engine " +
+			std::to_string(uml::memory::HeapRegion::reservation() >> 20) + " MiB; " + heap + "\n");
+		log_file.add(ouncarium::lending::describe() + "\n");
+		if (graphics_card != nullptr)
+			log_file.add(graphics_card->describe_vulkan() + "\n");
+	};
 	for (unsigned round = 0; state.load(std::memory_order_acquire) == State::running; ++round) {
-		if (round % 32 == 0)
-			least_free = std::min(least_free, heapGetFreeSize());
+		if (round % 8 == 0)
+			watch_memory();
+		if (round % 64 == 0)
+			ouncarium::lending::settle();
 		if (!frame()) {
 			if (open_program)
 				ouncarium::press_power_button();
@@ -1502,7 +1652,7 @@ void run(const Choice &chosen)
 					static_cast<double>(armGetSystemTickFreq()));
 			log_file.add(describe_card());
 			profile.start(guest_cpus);
-			ouncarium::app_code::start({.folder = android_app_code,
+			ouncarium::app_code::start({.folder = android_app_code, .left = heapGetFreeSize,
 				.tell = [](std::string_view text) { log_file.add(text); }});
 		}
 	}
@@ -1594,6 +1744,7 @@ int main(int, char **)
 		return 0;
 	}
 	guest_cpus = all_cpus();
+	load_settings();
 	/* This thread draws and reads the input, above the guest CPUs, and on the core of
 	 * the last. */
 	(void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2B);

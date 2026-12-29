@@ -5,6 +5,7 @@
 #include "cpu/arm64/aot/aot_runtime.hpp"
 #include "host/port/ahead_code.hpp"
 #include "host/port/ran_code.hpp"
+#include "host/port/tiering.hpp"
 #include "uml_ounce_host.h"
 
 #include <algorithm>
@@ -44,6 +45,11 @@ constexpr unsigned longest_before_making = 180;
 constexpr unsigned kept_behind = 60;
 /* Each CPU leaves the engine many times in this. */
 constexpr unsigned before_free = 20;
+constexpr unsigned before_free_in_need = 4;
+/* So much of the program's memory stays free for others when there is new code, and below this
+ * the code goes. */
+constexpr std::size_t left_for_others = std::size_t{128} << 20;
+constexpr std::size_t too_little = std::size_t{64} << 20;
 
 /* New code that is worth making a file again for. */
 constexpr std::size_t least_new = 2000;
@@ -145,6 +151,8 @@ private:
 	[[nodiscard]] bool wants_making(const Entry &entry) const;
 	void make(Entry &entry);
 	void free_retired(bool all);
+	void help_out();
+	[[nodiscard]] std::size_t spare() const;
 	[[nodiscard]] std::size_t taken() const;
 	[[nodiscard]] std::size_t loaded() const;
 	void tell(const char *format, ...) const __attribute__((format(printf, 2, 3)));
@@ -160,6 +168,7 @@ private:
 	std::array<File, files> files_{};
 	std::vector<Code> retired_;
 	unsigned ticks_{};
+	std::uint32_t shortages_{};
 };
 
 void Maker::tell(const char *format, ...) const
@@ -293,7 +302,7 @@ void Maker::load(Entry &entry)
 	}
 	const auto size = static_cast<std::size_t>(status.st_size);
 	const auto has_room = [&] {
-		return taken() + size <= options_.memory &&
+		return taken() + size <= options_.memory && size <= spare() &&
 			std::count_if(entries_.begin(), entries_.end(),
 				[](const auto &one) { return one.second.code.has_value(); }) +
 				static_cast<std::ptrdiff_t>(retired_.size()) <
@@ -360,6 +369,43 @@ void Maker::unload(Entry &entry)
 	entry.code->left = before_free;
 	retired_.push_back(std::move(*entry.code));
 	entry.code.reset();
+}
+
+/* What this may take of what the program has left. */
+std::size_t Maker::spare() const
+{
+	if (!options_.left)
+		return options_.memory;
+	const auto left = options_.left();
+	return left > left_for_others ? left - left_for_others : 0;
+}
+
+/* The program runs without this code too, only slower. */
+void Maker::help_out()
+{
+	const auto shortages = memory_shortages.load(std::memory_order_relaxed);
+	const bool in_need = std::exchange(shortages_, shortages) != shortages;
+	if (!in_need && (!retired_.empty() || !options_.left || options_.left() >= too_little))
+		return;
+	for (;;) {
+		Entry *most = nullptr;
+		const auto weight = [](const Entry &entry) {
+			return std::pair{entry.use != OUNCE_CODE_USED, entry.code->memory.bytes};
+		};
+		for (auto &[key, entry] : entries_)
+			if (entry.code && (most == nullptr || weight(entry) > weight(*most)))
+				most = &entry;
+		if (most == nullptr)
+			break;
+		tell("app code: memory is short, %s gives %.1f MiB back", most->name.c_str(),
+			megabytes(most->code->memory.bytes));
+		unload(*most);
+		/* A guest CPU waits for it: then all of them. */
+		if (!in_need)
+			break;
+	}
+	for (auto &code : retired_)
+		code.left = std::min(code.left, before_free_in_need);
 }
 
 void Maker::free_retired(bool all)
@@ -443,8 +489,10 @@ void Maker::make(Entry &entry)
 	/* As much as there is room for. If that is little, it waits for the app to end, which
 	 * gives the room of its code back. */
 	const auto others = taken() + making_takes;
-	const auto most = others >= options_.memory ? 0 :
-		(options_.memory - others) / convert::bytes_per_instruction;
+	const auto room = others >= options_.memory ? 0 : options_.memory - others;
+	const auto unused = spare();
+	const auto most = unused <= making_takes ? 0 :
+		std::min(room, unused - making_takes) / convert::bytes_per_instruction;
 	const auto had = instructions_in(entry.made);
 	if (had + std::min(entry.wanted_instructions, least_new_behind) > most) {
 		entry.since_new = 0;
@@ -557,6 +605,7 @@ void Maker::run()
 			continue;
 		next = Clock::now() + tick;
 		free_retired(false);
+		help_out();
 		if (++ticks_ % between_looks == 0)
 			look();
 		for (auto &[key, entry] : entries_)

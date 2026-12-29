@@ -233,9 +233,10 @@ public:
 				return event;
 		} catch (const std::exception &error) {
 			ouncarium::trouble = error.what();
-			say_trouble(cpu, memory);
+			if (std::chrono::steady_clock::now() - failed_when_ > apart)
+				say_trouble(cpu, memory);
 			const auto event = without_jit(cpu, generation);
-			return event == EngineEvent::fatal && may_try_again(cpu.pc) ?
+			return event == EngineEvent::fatal && may_try_again() ?
 				EngineEvent::continued : event;
 		}
 		say_trouble(cpu, memory);
@@ -289,18 +290,20 @@ private:
 	}
 
 	/* The interpreter had no memory for a piece of code. Others give some back
-	 * all the time, and the guest is where the last whole instruction left it. */
-	[[nodiscard]] bool may_try_again(std::uint64_t pc) noexcept
+	 * all the time, and the code of apps goes when this asks for it, which takes three
+	 * seconds. The guest is where the last whole instruction left it. */
+	[[nodiscard]] bool may_try_again() noexcept
 	{
-		constexpr unsigned most = 20;
-		constexpr auto soon = std::chrono::milliseconds{50};
+		using namespace std::chrono_literals;
 		const auto now = std::chrono::steady_clock::now();
-		if (std::exchange(failed_at_, pc) != pc || now - failed_when_ > soon)
-			failures_ = 0;
-		failed_when_ = now;
-		if (++failures_ > most)
+		if (now - failed_when_ > apart)
+			failing_since_ = now;
+		const auto waited = now - failing_since_;
+		ouncarium::memory_shortages.fetch_add(1, std::memory_order_relaxed);
+		if (waited > 10s)
 			return false;
-		std::this_thread::sleep_for(std::chrono::milliseconds{1});
+		std::this_thread::sleep_for(waited < 20ms ? 1ms : 5ms);
+		failed_when_ = std::chrono::steady_clock::now();
 		return true;
 	}
 
@@ -500,9 +503,9 @@ private:
 	bool joined_{};
 	/* It could not. */
 	bool refused_{};
-	std::uint64_t failed_at_{1};
-	std::chrono::steady_clock::time_point failed_when_{};
-	unsigned failures_{};
+	/* Failures with less than this between them are one. */
+	static constexpr auto apart = std::chrono::milliseconds{100};
+	std::chrono::steady_clock::time_point failing_since_{}, failed_when_{};
 	/* Which of the two has the run, or had the last one. */
 	bool compiled_{};
 	bool single_step_{};

@@ -17,6 +17,10 @@ namespace {
 constexpr std::size_t grain = std::size_t{64} << 10;
 /* What a running program gives back stays here up to this: it often wants the same again. */
 constexpr std::size_t kept_while_used = std::size_t{64} << 20;
+/* Until settle() finds that nobody took any for so long. Then one block of the size that the
+ * driver usually asks for stays. */
+constexpr unsigned long long idle_ns = 10'000'000'000;
+constexpr std::size_t usual_block = std::size_t{16} << 20;
 constexpr auto longest_wait = std::chrono::seconds{3};
 /* After Linux had none. */
 constexpr unsigned long long pause_ns = 1'000'000'000;
@@ -31,7 +35,7 @@ struct State final {
 	std::deque<ounce_loan> requests;
 	/* Requests that Linux has not answered. */
 	unsigned open{};
-	unsigned long long refused_at{};
+	unsigned long long refused_at{}, taken_at{};
 	std::size_t most_kept{};
 	/* By their distance from the start of RAM: where each begins, and its size. */
 	std::map<std::size_t, std::size_t> free, used;
@@ -73,14 +77,17 @@ void add_free(State &all, std::size_t start, std::size_t bytes)
 		}
 }
 
-/* Gives Linux whole pieces back until no more than `keep` bytes are free. */
-void trim(State &all, std::size_t keep)
+constexpr std::size_t none = ~std::size_t{0};
+
+/* Gives Linux whole pieces back until no more than `keep` bytes are free, and nothing of the
+ * free block that begins at `not_this`. */
+void trim(State &all, std::size_t keep, std::size_t not_this = none)
 {
 	bool any = false;
 	for (auto entry = all.free.begin(); entry != all.free.end() && all.free_bytes > keep;) {
 		const auto [start, bytes] = *entry;
 		const std::size_t first = up(start, piece), end = (start + bytes) / piece * piece;
-		if (first >= end) {
+		if (first >= end || start == not_this) {
 			++entry;
 			continue;
 		}
@@ -179,6 +186,7 @@ std::byte *take(std::size_t bytes) noexcept
 			best = entry;
 	if (bytes == 0 || best == all.free.end())
 		return nullptr;
+	all.taken_at = ounce_monotonic_ns();
 	const auto [start, room] = *best;
 	all.free.erase(best);
 	if (room > bytes)
@@ -234,6 +242,28 @@ void return_all() noexcept
 	const std::lock_guard lock{all.mutex};
 	all.most_kept = 0;
 	trim(all, 0);
+}
+
+void settle() noexcept
+{
+	State &all = state();
+	const std::lock_guard lock{all.mutex};
+	if (all.free_bytes <= usual_block || all.open != 0 ||
+	    ounce_monotonic_ns() - all.taken_at < idle_ns)
+		return;
+	/* The smallest block that is large enough. */
+	auto best = all.free.end();
+	for (auto entry = all.free.begin(); entry != all.free.end(); ++entry)
+		if (entry->second >= usual_block + piece &&
+		    (best == all.free.end() || entry->second < best->second))
+			best = entry;
+	if (best == all.free.end()) {
+		trim(all, usual_block);
+		return;
+	}
+	trim(all, 0, best->first);
+	/* That one stays as it was, and what is left of the others is not a whole piece. */
+	trim(all, all.free_bytes - best->second + usual_block);
 }
 
 bool in_use() noexcept

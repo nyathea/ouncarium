@@ -17,8 +17,9 @@ constexpr std::uint32_t rgb(std::uint32_t value)
 		(value >> 16 & 0xff);
 }
 
-constexpr std::uint32_t background = rgb(0x0f1318);
-constexpr std::uint32_t foreground = rgb(0xd2d6da);
+/* As a boot loader's, and Linux's after it. */
+constexpr std::uint32_t background = rgb(0x000000);
+constexpr std::uint32_t foreground = rgb(0xa8a8a8);
 constexpr std::uint32_t help_colour = rgb(0x8a939c);
 
 /* Blue and red are lighter than usual, which are hard to read on black. */

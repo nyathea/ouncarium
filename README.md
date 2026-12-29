@@ -23,25 +23,17 @@ It is an experiment. Many apps are slow, some show graphical glitches, and games
 You need a Switch 2 with kaiHEN, 11 GB free on its SD card, and a network with internet for the console.
 
 1. Copy `ouncarium.nro` from the [releases](https://github.com/nyathea/ouncarium/releases) into `/switch/` on the SD card.
-2. Start Ouncarium from the homebrew menu and press A. It gets Android from GitHub, 1.2 GB. When the
+2. Start Ouncarium from the homebrew menu and choose *Install Android*. It comes from GitHub, 1.2 GB. When the
    connection breaks in between, it goes on by itself.
-3. Press R.
+3. Choose *Android*. From then on it starts by itself after 5 seconds, unless you press something.
 
-The first start makes the disk that Android writes to, 8 GB unless you choose a larger one with Y before.
+The first start makes the disk that Android writes to, 8 GB unless you choose a larger one in *Options* before.
 
 ## Use
 
-| In the menu | |
-| --- | --- |
-| A | Gets Android, or the part of it that is missing |
-| R | Starts Android |
-| ZR | Tests the graphics and the video decoder |
-| Y | The size of Android's disk |
-| X | Swap on the SD card |
-| ZL | Higher clocks on or off |
-| Up | Apps from a PC on or off |
-| Down | Six CPUs for Android, or four |
-| + | Leaves |
+The menu works like a boot loader's: the directional buttons or the left stick choose an entry, A starts it, B goes back
+and + leaves. Everything else is in *Options*: clocks, CPU cores, Android's disk, swap, apps from a PC, and a test of the
+graphics and the video decoder. Ouncarium remembers what you choose.
 
 While Android runs, − changes between its picture and its log. **To end it**, use Android's own power
 menu: swipe down from the top of the screen and touch the power sign. Pressing + twice ends it at once and
@@ -50,14 +42,14 @@ can lose what was changed in the last seconds.
 **Higher clocks are on unless you turn them off.** With a charger or in the dock, the CPU then runs at 1,702 MHz and the RAM
 at 3,200 MHz or more. On battery both stay as the system has them.
 
-**Android's disk** is `/switch/ouncarium/android/data.img`. Y makes it larger, up to 256 GB, and what is on it stays. The file
+**Android's disk** is `/switch/ouncarium/android/data.img`. *Options* makes it larger, up to 256 GB, and what is on it stays. The file
 takes all of its size on the card at once, and it cannot be made smaller again. Delete it to begin with a new Android.
 
-**Swap** is off unless you turn it on with X. Android then moves memory that it has not used for long to the SD card when its RAM
+**Swap** is off unless you turn it on in *Options*. Android then moves memory that it has not used for long to the SD card when its RAM
 is full, so more apps stay open. The card is far slower than RAM, so coming back to such an app takes a moment, and all the
 writing wears the card. Android packs memory in its RAM already, and the card comes after that.
 
-**Apps from a PC:** press Up in the menu, which shows the console's address, and start Android. When the log says
+**Apps from a PC:** turn them on in *Options*, which shows the console's address, and start Android. When the log says
 "Android is ready for a PC":
 
 ```sh

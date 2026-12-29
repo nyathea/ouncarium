@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -24,5 +25,9 @@ struct EngineUse final {
 };
 
 [[nodiscard]] EngineUse engine_use() noexcept;
+
+/* How often a guest CPU could not go on for want of memory. It waits, and tries again. Whoever
+ * has memory that the program can do without gives it back when this grows. */
+inline std::atomic<std::uint32_t> memory_shortages{0};
 
 } // namespace ouncarium

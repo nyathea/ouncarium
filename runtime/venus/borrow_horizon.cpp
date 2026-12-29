@@ -23,8 +23,9 @@ constexpr std::size_t alignment = std::size_t{64} << 10;
 thread_local bool borrowing;
 
 /* Below this much heap, large blocks come from Linux. The rest is for what cannot be borrowed:
- * the video decoder, the engine, and everything small. */
-constexpr std::size_t little = std::size_t{256} << 20, enough = little + (std::size_t{64} << 20);
+ * the video decoder, the engine, the code of apps, and everything small. One game took 300 MiB
+ * for that. */
+constexpr std::size_t little = std::size_t{512} << 20, enough = little + (std::size_t{128} << 20);
 /* The driver puts what is smaller than half of this in blocks of this size, and a larger picture
  * in one of its own. */
 constexpr std::size_t usual_block = std::size_t{16} << 20;

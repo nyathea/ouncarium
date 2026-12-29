@@ -21,6 +21,9 @@ struct Options final {
 	/* What all of this takes at most, with what it takes to make code. Without an app it
 	 * takes next to nothing. */
 	std::size_t memory{std::size_t{64} << 20};
+	/* How much memory the whole program has left. When that is little, this one gives the
+	 * code back that takes the most. Without it there is always enough. */
+	std::function<std::size_t()> left;
 	/* Gets lines for the log, from another thread. */
 	std::function<void(std::string_view)> tell;
 };

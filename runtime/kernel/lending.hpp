@@ -36,6 +36,8 @@ bool give(void *memory) noexcept;
 
 /* No program is left that borrows: everything goes back that nobody has. */
 void return_all() noexcept;
+/* Now and then: what nobody wanted for a while goes back, but for a block for the next picture. */
+void settle() noexcept;
 
 /* Whether somebody still has any: then RAM has to stay where it is. */
 [[nodiscard]] bool in_use() noexcept;

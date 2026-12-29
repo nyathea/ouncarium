@@ -54,7 +54,7 @@ There are three ways to run guest code, and `host/port/tiered_engine.cpp` choose
   that the interpreter's side entered, and the floating-point environment stays in the CPU's registers (patch 0014). A function made ahead of time
   that the JIT's code calls over and over for a moment only, such as `malloc()`, goes to the JIT too, after 1,024 times.
 - **When one of them cannot go on**, for want of memory for example, the program does not end: the interpreter does what the
-  JIT could not, and tries its own work again up to 20 times. The log has the reason: `engine: the JIT could not go on at …`
+  JIT could not, and tries its own work again for 10 s, while the code of apps goes. The log has the reason: `engine: the JIT could not go on at …`
   (patch 0015). If the program ends after all, Linux adds which one it was and in which library.
 - **Exclusive loads and stores** (`LDXR`, `STXR`) work on the value: the load keeps the address and what it read, the store is
   one compare-and-swap (patch 0011). Upstream's JIT stops all other CPUs for each pair that does not fit into one unit, which
@@ -105,8 +105,9 @@ What apps bring along runs the slow way the first time, and the program makes co
 5. When code of that library is busy again, the file is loaded. 30 s after the app went to the background its memory is free again.
    Functions that ran since then are added to the file.
 
-All of it stays below 64 MiB, with the 120 bytes for each instruction that making code takes. What does not fit waits
-until the app ends, or is left out.
+All of it stays below 64 MiB, with the 120 bytes for each instruction that making code takes, and leaves the rest of the
+program 128 MiB. What does not fit waits until the app ends, or is left out. When less than 64 MiB are left, or a guest CPU
+waits for memory, this code goes again: what is not in use first, then the largest.
 
 ## The Linux kernel
 
@@ -192,8 +193,10 @@ holds only pages that can move. `runtime/kernel/lending.cpp` asks for blocks of 
 more, and gives them back later. `tools/build-mesa.sh` renames the driver's `malloc` for that
 (`runtime/venus/borrow_horizon.cpp`). The GPU uses that memory as fast as its own. Wild Life borrowed 824 MiB.
 
-Android's ordinary windows borrow too, but only when the heap has less than 256 MiB left or no block that is large enough
-(`find_room()`). A window of 1920x1080 needs 8.4 MiB in one piece. Without that, apps ended because they got no picture.
+Android's ordinary windows borrow too, but only when the heap has less than 512 MiB left or no block that is large enough
+(`find_room()`). The heap is for what cannot be borrowed: a game took 300 MiB of it for the engine, the driver's small
+blocks and its own code, and the video decoder needs some too. What nobody took for 10 s goes back to Android, except
+one block for the next picture (`settle()`). A window of 1920x1080 needs 8.4 MiB in one piece. Without that, apps ended because they got no picture.
 A new Vulkan device needs 32 MiB in one piece and finds it in the same way.
 What a program still had when Android ended it is given back at once; its instance goes after its last device (`door.cpp`).
 
@@ -236,6 +239,8 @@ them.
 - **Touch** (`touchscreen.cpp`): read every 4 ms. Once per picture was too seldom, and Android left pictures out. No finger that comes
   or leaves is lost.
 - **Battery** (`battery.cpp`): the charge that the console's own menu shows.
+- **The menu** (`menu.cpp`) is text for the same terminal that shows Linux's log. It looks like GRUB, and Android starts after
+  5 s without a button. Clocks and CPU cores are kept in `settings.txt`.
 
 ## Memory
 
@@ -248,7 +253,7 @@ them.
 | Engine's own heap | grows by 8 MiB |
 | Linux's `vmalloc` area, in Android's RAM | 96 MiB |
 
-The log's `speed:` lines say how much heap was free at the least.
+The log's `speed:` lines say how much heap was free at the least, and `memory gets short:` who had it then.
 
 ## Clocks
 
